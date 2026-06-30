@@ -501,7 +501,7 @@ export default function PatchGuardPro() {
           </div>
 
           {/* CONTENT */}
-          <div style={{ flex:1, overflowY:"auto", padding:20, scrollbarWidth:"thin", scrollbarColor:"rgba(255,255,255,0.1) transparent" }}>
+          <div style={{ flex:1, overflowY:"auto", padding:"20px max(20px, calc((100% - 1380px) / 2))", scrollbarWidth:"thin", scrollbarColor:"rgba(255,255,255,0.1) transparent" }}>
 
             {/* ── DASHBOARD ── */}
             {tab==="dashboard" && (
@@ -551,6 +551,45 @@ export default function PatchGuardPro() {
                   <button onClick={handleScanAll} disabled={!!scanAllProg} style={{ background:"linear-gradient(135deg,#8b7dff,#6d5ef0)",border:"none",color:"white",boxShadow:"0 4px 14px rgba(109,94,240,0.35)",padding:"9px 20px",borderRadius:7,cursor:scanAllProg?"not-allowed":"pointer",fontFamily:"inherit",fontWeight:600,fontSize:12,opacity:scanAllProg?0.6:1 }}>{scanAllProg?`Scanning ${scanAllProg.cur}/${scanAllProg.total}…`:"⟳  Full Scan"}</button>
                   <button onClick={()=>setTab("apps")} style={{ background:"rgba(255,255,255,0.04)",border:"1px solid rgba(255,255,255,0.1)",color:"#c2c2de",padding:"9px 16px",borderRadius:7,cursor:"pointer",fontFamily:"inherit",fontWeight:500,fontSize:12 }}>View All Apps →</button>
                   {scanAllProg && <div style={{ flex:1,maxWidth:180,background:"rgba(255,255,255,0.05)",borderRadius:2,height:3,overflow:"hidden",alignSelf:"center" }}><div style={{ height:"100%",background:"linear-gradient(90deg,#4f46e5,#7c3aed)",width:`${(scanAllProg.cur/scanAllProg.total)*100}%`,transition:"width 0.3s ease" }}/></div>}
+                </div>
+
+                {/* GET PROTECTED + PROTECTION STATUS */}
+                <div style={{ display:"grid", gridTemplateColumns:"1.15fr 1fr", gap:12, marginTop:12 }}>
+                  <div style={{ background:"#14141f", border:"1px solid rgba(255,255,255,0.1)", borderRadius:10, padding:"14px 16px" }}>
+                    <div style={{ fontSize:9, fontFamily:"JetBrains Mono,monospace", color:"#9292bf", letterSpacing:2, textTransform:"uppercase", marginBottom:6 }}>Get Protected</div>
+                    {[
+                      { icon:"search",   title:"Run a full scan",        desc:`Check all ${installedApps.length} installed apps against NVD + CISA KEV`, status: scanned>0?`${scanned}/${installedApps.length} scanned`:"Not started", done: installedApps.length>0 && scanned>=installedApps.length, onClick: handleScanAll },
+                      { icon:"alert",    title:"Review vulnerabilities", desc:"Triage findings by severity in Apps and the CVE Explorer",                status: allCVEs.length>0?`${allCVEs.length} found`:"—",            done:false, onClick:()=>setTab("cves") },
+                      { icon:"download", title:"Patch outdated apps",     desc:"One-click winget / brew updates for vulnerable apps",                    status: patchableCount>0?`${patchableCount} ready`:"—",       done:false, onClick: patchableCount>0?handlePatchAll:()=>setTab("apps") },
+                    ].map((s,i,arr)=>(
+                      <button key={s.title} onClick={s.onClick} style={{ width:"100%", textAlign:"left", display:"flex", alignItems:"center", gap:12, padding:"11px 6px", background:"none", border:"none", borderBottom:i<arr.length-1?"1px solid rgba(255,255,255,0.06)":"none", cursor:"pointer" }}>
+                        <div style={{ width:34, height:34, borderRadius:9, flexShrink:0, display:"flex", alignItems:"center", justifyContent:"center", background:s.done?"rgba(127,255,196,0.1)":"rgba(124,111,247,0.1)", border:`1px solid ${s.done?"rgba(127,255,196,0.3)":"rgba(124,111,247,0.25)"}`, color:s.done?"#7fffc4":"#c0b8ff" }}><Icon name={s.done?"check":s.icon} size={17}/></div>
+                        <div style={{ flex:1, minWidth:0 }}>
+                          <div style={{ fontSize:13, fontWeight:500, color:"#f0f0fa" }}>{s.title}</div>
+                          <div style={{ fontSize:11, color:"#9292bf", marginTop:1 }}>{s.desc}</div>
+                        </div>
+                        <span style={{ fontSize:10, fontFamily:"JetBrains Mono,monospace", fontWeight:600, color:s.done?"#7fffc4":"#9292bf", flexShrink:0 }}>{s.status}</span>
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ background:"#14141f", border:"1px solid rgba(255,255,255,0.1)", borderRadius:10, padding:"14px 16px" }}>
+                    <div style={{ fontSize:9, fontFamily:"JetBrains Mono,monospace", color:"#9292bf", letterSpacing:2, textTransform:"uppercase", marginBottom:12 }}>Protection Status</div>
+                    <div style={{ marginBottom:14 }}>
+                      <div style={{ display:"flex", justifyContent:"space-between", marginBottom:6 }}><span style={{ fontSize:11, color:"#c2c2de" }}>Scan coverage</span><span style={{ fontSize:11, fontFamily:"JetBrains Mono,monospace", color:scanned>=installedApps.length&&installedApps.length>0?"#7fffc4":"#c0b8ff" }}>{scanned}/{installedApps.length}</span></div>
+                      <div style={{ height:6, background:"rgba(255,255,255,0.06)", borderRadius:3, overflow:"hidden" }}><div style={{ height:"100%", width:`${installedApps.length?Math.round(scanned/installedApps.length*100):0}%`, background:"linear-gradient(90deg,#7c6ff7,#7fffc4)", borderRadius:3, transition:"width 0.3s ease" }}/></div>
+                    </div>
+                    {[
+                      { label:"CISA KEV feed", val:kevLoading?"Loading…":`${kevSet.size.toLocaleString()} entries`, c:kevLoading?"#9292bf":"#7fffc4" },
+                      { label:"NIST NVD",      val:"Live",                                                       c:"#7fffc4" },
+                      { label:"AI remediation",val:"Secure proxy",                                               c:"#7fffc4" },
+                      { label:"Updates waiting",val:`${availUpdates.length}`,                                     c:availUpdates.length?"#ffe080":"#7fffc4" },
+                    ].map((row,i,arr)=>(
+                      <div key={row.label} style={{ display:"flex", alignItems:"center", justifyContent:"space-between", padding:"9px 0", borderBottom:i<arr.length-1?"1px solid rgba(255,255,255,0.06)":"none" }}>
+                        <span style={{ fontSize:12, color:"#c2c2de" }}>{row.label}</span>
+                        <span style={{ display:"flex", alignItems:"center", gap:6, fontSize:11, fontFamily:"JetBrains Mono,monospace", color:row.c }}><span style={{ width:5, height:5, borderRadius:"50%", background:"currentColor", display:"inline-block" }}/>{row.val}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}
