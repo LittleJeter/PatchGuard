@@ -1,0 +1,30 @@
+{
+  "productName": "PatchGuard Pro",
+  "version": "1.0.0",
+  "identifier": "com.patchguard.pro",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [{
+      "title": "PatchGuard Pro",
+      "width": 1200, "height": 800,
+      "minWidth": 920, "minHeight": 620,
+      "resizable": true, "center": true
+    }],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' https://services.nvd.nist.gov https://www.cisa.gov https://api.github.com http://localhost:8787; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://cdn.jsdelivr.net; font-src https://fonts.gstatic.com https://cdn.jsdelivr.net"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Utility",
+    "icon": ["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.icns","icons/icon.ico"],
+    "windows": { "nsis": { "installMode": "perUser" } }
+  }
+}
