@@ -88,11 +88,88 @@ function cpeMatches(cve) {
   (cve.configurations||[]).forEach(cfg => (cfg.nodes||[]).forEach(walk));
   return out;
 }
+// Maps an installed app to the CPE vendor/product tokens that identify it.
+// `app`: tokens that must all appear in the DisplayName. `cpe`: token groups —
+// a CVE's cpeMatch belongs to this app if any group's tokens all appear in that
+// match's vendor+product. Lets us discard cross-product keyword-search noise
+// (e.g. an Adobe CVE that merely name-drops "Chrome").
+const CPE_MAP = [
+  { app:["google","chrome"],         cpe:[["chrome"]] },
+  { app:["chrome"],                  cpe:[["chrome"]] },
+  { app:["firefox"],                 cpe:[["firefox"]] },
+  { app:["thunderbird"],             cpe:[["thunderbird"]] },
+  { app:["edge"],                    cpe:[["edge"]] },
+  { app:["acrobat"],                 cpe:[["acrobat"]] },
+  { app:["zoom"],                    cpe:[["zoom"]] },
+  { app:["vlc"],                     cpe:[["vlc"]] },
+  { app:["7","zip"],                 cpe:[["7","zip"]] },
+  { app:["7zip"],                    cpe:[["7","zip"]] },
+  { app:["notepad"],                 cpe:[["notepad"]] },
+  { app:["git"],                     cpe:[["git"]] },
+  { app:["python"],                  cpe:[["python"]] },
+  { app:["node","js"],               cpe:[["node"]] },
+  { app:["nodejs"],                  cpe:[["node"]] },
+  { app:["visual","studio","code"],  cpe:[["visual","studio","code"]] },
+  { app:["powertoys"],               cpe:[["powertoys"]] },
+  { app:["powershell"],              cpe:[["powershell"]] },
+  { app:["discord"],                 cpe:[["discord"]] },
+  { app:["slack"],                   cpe:[["slack"]] },
+  { app:["spotify"],                 cpe:[["spotify"]] },
+  { app:["steam"],                   cpe:[["steam"]] },
+  { app:["obs"],                     cpe:[["obs"]] },
+  { app:["audacity"],                cpe:[["audacity"]] },
+  { app:["handbrake"],               cpe:[["handbrake"]] },
+  { app:["telegram"],                cpe:[["telegram"]] },
+  { app:["signal"],                  cpe:[["signal"]] },
+  { app:["teamviewer"],              cpe:[["teamviewer"]] },
+  { app:["anydesk"],                 cpe:[["anydesk"]] },
+  { app:["qbittorrent"],             cpe:[["qbittorrent"]] },
+  { app:["filezilla"],               cpe:[["filezilla"]] },
+  { app:["wireshark"],               cpe:[["wireshark"]] },
+  { app:["blender"],                 cpe:[["blender"]] },
+  { app:["gimp"],                    cpe:[["gimp"]] },
+  { app:["inkscape"],                cpe:[["inkscape"]] },
+  { app:["libreoffice"],             cpe:[["libreoffice"]] },
+  { app:["putty"],                   cpe:[["putty"]] },
+  { app:["winscp"],                  cpe:[["winscp"]] },
+  { app:["bitwarden"],               cpe:[["bitwarden"]] },
+  { app:["keepass"],                 cpe:[["keepass"]] },
+  { app:["winrar"],                  cpe:[["winrar"]] },
+  { app:["dropbox"],                 cpe:[["dropbox"]] },
+  { app:["obsidian"],                cpe:[["obsidian"]] },
+];
+// Split a name/CPE field into lowercase alphanumeric tokens.
+function nameTokens(s) { return (String(s).toLowerCase().match(/[a-z0-9]+/g)) || []; }
+// Resolve an app to its CPE token-groups, preferring the most specific entry; null = unmapped.
+function appCpeGroups(appName) {
+  const toks = new Set(nameTokens(appName));
+  let best = null;
+  for (const e of CPE_MAP) if (e.app.every(t => toks.has(t)) && (!best || e.app.length > best.app.length)) best = e;
+  return best ? best.cpe : null;
+}
+// Vendor+product token set for one cpeMatch entry.
+function cpeMatchTokens(m) {
+  const p = (m.criteria || "").split(":");
+  return new Set([...nameTokens(p[3] || ""), ...nameTokens(p[4] || "")]);
+}
+// Does this cpeMatch belong to the app described by `groups`? (null groups → accept all.)
+function cpeMatchIsForApp(m, groups) {
+  if (!groups) return true;
+  const tk = cpeMatchTokens(m);
+  return groups.some(g => g.every(t => tk.has(t)));
+}
+
 // "affected" | "not-affected" | "unknown" for installed version `v` vs a CVE.
-function versionStatus(v, cve) {
+// `groups` (from appCpeGroups) restricts evaluation to the app's own CPE product.
+function versionStatus(v, cve, groups) {
   if (!v || /unknown/i.test(v)) return "unknown";
-  const matches = cpeMatches(cve).filter(m => m.vulnerable);
+  let matches = cpeMatches(cve).filter(m => m.vulnerable);
   if (!matches.length) return "unknown";
+  if (groups) {
+    const mine = matches.filter(m => cpeMatchIsForApp(m, groups));
+    if (!mine.length) return "not-affected"; // no CPE for this product → cross-product noise
+    matches = mine;
+  }
   let sawConstraint=false, sawAllVersions=false;
   for (const m of matches) {
     const cpeVer=(m.criteria||"").split(":")[5];
@@ -113,13 +190,14 @@ async function fetchCVEs(appName, appVersion) {
     const res = await fetch(`https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=${encodeURIComponent(kw)}&resultsPerPage=20`);
     if (!res.ok) return { cves:[], filtered:0 };
     const data = await res.json();
+    const groups = appCpeGroups(appName); // app's CPE product, for cross-product filtering
     const all = (data.vulnerabilities||[]).map(v => {
       const cve = v.cve, m = cve.metrics?.cvssMetricV31?.[0]||cve.metrics?.cvssMetricV30?.[0]||cve.metrics?.cvssMetricV2?.[0];
       const score = m?.cvssData?.baseScore||0;
       const severity = score>=9?"CRITICAL":score>=7?"HIGH":score>=4?"MEDIUM":score>0?"LOW":"NONE";
-      return { id:cve.id, score, severity, description:cve.descriptions?.find(d=>d.lang==="en")?.value||"", published:cve.published?.split("T")[0]||"", versionMatch:versionStatus(appVersion, cve) };
+      return { id:cve.id, score, severity, description:cve.descriptions?.find(d=>d.lang==="en")?.value||"", published:cve.published?.split("T")[0]||"", versionMatch:versionStatus(appVersion, cve, groups) };
     });
-    // Drop CVEs whose affected ranges provably exclude the installed version.
+    // Drop CVEs that don't affect this install — version provably fixed, or a different product.
     const cves = all.filter(c => c.versionMatch !== "not-affected");
     return { cves, filtered: all.length - cves.length };
   } catch { return { cves:[], filtered:0 }; }
@@ -305,7 +383,7 @@ function AppRow({ app, cveResult, scanning, patching, onScan, onPatch, onAI, kev
       </div>
       {expanded && cveResult && (
         <div style={{ borderTop:"1px solid rgba(255,255,255,0.05)", padding:"9px 14px 12px", background:"rgba(0,0,0,0.14)" }}>
-          {!cves.length ? <span style={{ fontSize:11, color:"#7fffc4", fontFamily:"JetBrains Mono,monospace" }}>{filtered>0 ? `✓ ${filtered} CVE${filtered>1?"s":""} found but fixed in your version (v${app.version}).` : "✓ No CVEs found in NVD database."}</span>
+          {!cves.length ? <span style={{ fontSize:11, color:"#7fffc4", fontFamily:"JetBrains Mono,monospace" }}>{filtered>0 ? `✓ ${filtered} CVE${filtered>1?"s":""} found but none affect this install (v${app.version}).` : "✓ No CVEs found in NVD database."}</span>
             : [...cves].sort((a,b)=>b.score-a.score).map(cve => (
             <div key={cve.id} style={{ borderLeft:`2px solid ${SEV[cve.severity]?.color}`, paddingLeft:9, marginBottom:8, paddingBottom:8, borderBottom:"1px solid rgba(255,255,255,0.04)" }}>
               <div style={{ display:"flex", alignItems:"center", gap:6, flexWrap:"wrap", marginBottom:3 }}>
@@ -320,7 +398,7 @@ function AppRow({ app, cveResult, scanning, patching, onScan, onPatch, onAI, kev
               <p style={{ color:"#c2c2de", fontSize:10, margin:"5px 0 0", lineHeight:1.5, display:"-webkit-box", WebkitLineClamp:2, WebkitBoxOrient:"vertical", overflow:"hidden" }}>{cve.description}</p>
             </div>
           ))}
-          {cves.length>0 && filtered>0 && <div style={{ fontSize:10, color:"#7fffc4", fontFamily:"JetBrains Mono,monospace", marginTop:2 }}>✓ {filtered} more CVE{filtered>1?"s":""} hidden — fixed in your version (v{app.version}).</div>}
+          {cves.length>0 && filtered>0 && <div style={{ fontSize:10, color:"#7fffc4", fontFamily:"JetBrains Mono,monospace", marginTop:2 }}>✓ {filtered} more CVE{filtered>1?"s":""} hidden — fixed in your version or a different product.</div>}
         </div>
       )}
     </div>
@@ -384,7 +462,7 @@ export default function PatchGuardPro() {
     const kev = cves.filter(c=>kevSet.has(c.id)).length, crit = cves.filter(c=>c.severity==="CRITICAL").length;
     if (kev)  toast(`⚠ ${app.name}: ${kev} actively-exploited CVE${kev>1?"s":""}`, "#ff8f8f");
     else if (crit) toast(`! ${app.name}: ${crit} critical CVE${crit>1?"s":""}`, "#ffb866");
-    else if (!cves.length) toast(filtered>0 ? `✓ ${app.name} — ${filtered} CVE${filtered>1?"s":""} fixed in v${app.version}` : `✓ ${app.name} — no CVEs found`);
+    else if (!cves.length) toast(filtered>0 ? `✓ ${app.name} — ${filtered} CVE${filtered>1?"s":""} don't affect v${app.version}` : `✓ ${app.name} — no CVEs found`);
   }, [kevSet, toast]);
 
   const handleScanAll = useCallback(async () => {
