@@ -62,20 +62,67 @@ async function getAIAnalysis(appName, version, cves, kevIds) {
   } catch(e) { console.warn("AI failed:", e.message); return null; }
 }
 
+// ─── VERSION-AWARE MATCHING ──────────────────────────────────────────────────
+// Compare dotted version strings numerically ("23.006.20320" -> [23,6,20320]).
+function cmpVer(a, b) {
+  const pa = String(a).split(/[.\-+~_]/), pb = String(b).split(/[.\-+~_]/);
+  for (let i=0; i<Math.max(pa.length, pb.length); i++) {
+    const x=pa[i]??"0", y=pb[i]??"0";
+    const nx=/^\d+$/.test(x), ny=/^\d+$/.test(y);
+    if (nx && ny) { const d=parseInt(x,10)-parseInt(y,10); if (d) return d<0?-1:1; }
+    else if (x!==y) return x<y?-1:1;
+  }
+  return 0;
+}
+// Does installed version `v` fall inside the range bounds on a cpeMatch entry?
+function inRange(v, m) {
+  if (m.versionStartIncluding && cmpVer(v, m.versionStartIncluding) <  0) return false;
+  if (m.versionStartExcluding && cmpVer(v, m.versionStartExcluding) <= 0) return false;
+  if (m.versionEndIncluding   && cmpVer(v, m.versionEndIncluding)   >  0) return false;
+  if (m.versionEndExcluding   && cmpVer(v, m.versionEndExcluding)   >= 0) return false;
+  return true;
+}
+// Flatten every cpeMatch across a CVE's configurations.
+function cpeMatches(cve) {
+  const out=[]; const walk=n=>{ if(!n) return; (n.cpeMatch||[]).forEach(m=>out.push(m)); (n.children||[]).forEach(walk); };
+  (cve.configurations||[]).forEach(cfg => (cfg.nodes||[]).forEach(walk));
+  return out;
+}
+// "affected" | "not-affected" | "unknown" for installed version `v` vs a CVE.
+function versionStatus(v, cve) {
+  if (!v || /unknown/i.test(v)) return "unknown";
+  const matches = cpeMatches(cve).filter(m => m.vulnerable);
+  if (!matches.length) return "unknown";
+  let sawConstraint=false, sawAllVersions=false;
+  for (const m of matches) {
+    const cpeVer=(m.criteria||"").split(":")[5];
+    const pinned = cpeVer && cpeVer!=="*" && cpeVer!=="-";
+    const ranged = m.versionStartIncluding||m.versionStartExcluding||m.versionEndIncluding||m.versionEndExcluding;
+    if (pinned)      { sawConstraint=true; if (cmpVer(v,cpeVer)===0) return "affected"; }
+    else if (ranged) { sawConstraint=true; if (inRange(v,m))         return "affected"; }
+    else             sawAllVersions=true; // version "*" with no bounds → can't confirm OR exclude
+  }
+  if (sawAllVersions) return "unknown";              // unbounded match — keep, but don't claim certainty
+  return sawConstraint ? "not-affected" : "unknown"; // bounded ranges all excluded v → safe to hide
+}
+
 // ─── CVE + KEV ───────────────────────────────────────────────────────────────
-async function fetchCVEs(appName) {
+async function fetchCVEs(appName, appVersion) {
   try {
     const kw = appName.replace(/\d+\.[\d.]+/,"").replace(/[()]/g,"").trim();
-    const res = await fetch(`https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=${encodeURIComponent(kw)}&resultsPerPage=6`);
-    if (!res.ok) return [];
+    const res = await fetch(`https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=${encodeURIComponent(kw)}&resultsPerPage=20`);
+    if (!res.ok) return { cves:[], filtered:0 };
     const data = await res.json();
-    return (data.vulnerabilities||[]).map(v => {
+    const all = (data.vulnerabilities||[]).map(v => {
       const cve = v.cve, m = cve.metrics?.cvssMetricV31?.[0]||cve.metrics?.cvssMetricV30?.[0]||cve.metrics?.cvssMetricV2?.[0];
       const score = m?.cvssData?.baseScore||0;
       const severity = score>=9?"CRITICAL":score>=7?"HIGH":score>=4?"MEDIUM":score>0?"LOW":"NONE";
-      return { id:cve.id, score, severity, description:cve.descriptions?.find(d=>d.lang==="en")?.value||"", published:cve.published?.split("T")[0]||"" };
+      return { id:cve.id, score, severity, description:cve.descriptions?.find(d=>d.lang==="en")?.value||"", published:cve.published?.split("T")[0]||"", versionMatch:versionStatus(appVersion, cve) };
     });
-  } catch { return []; }
+    // Drop CVEs whose affected ranges provably exclude the installed version.
+    const cves = all.filter(c => c.versionMatch !== "not-affected");
+    return { cves, filtered: all.length - cves.length };
+  } catch { return { cves:[], filtered:0 }; }
 }
 
 async function fetchKEV() {
@@ -229,6 +276,7 @@ function PatchAllModal({ state, onClose }) {
 function AppRow({ app, cveResult, scanning, patching, onScan, onPatch, onAI, kevSet, availableUpdates }) {
   const [expanded, setExpanded] = useState(false);
   const cves = cveResult?.cves||[];
+  const filtered = cveResult?.filtered||0;
   const worst = [...cves].sort((a,b)=>sevOrd(a.severity)-sevOrd(b.severity))[0];
   const sev = worst ? worst.severity : cveResult ? "NONE" : null;
   const kevC = cves.filter(c=>kevSet.has(c.id)).length;
@@ -257,19 +305,22 @@ function AppRow({ app, cveResult, scanning, patching, onScan, onPatch, onAI, kev
       </div>
       {expanded && cveResult && (
         <div style={{ borderTop:"1px solid rgba(255,255,255,0.05)", padding:"9px 14px 12px", background:"rgba(0,0,0,0.14)" }}>
-          {!cves.length ? <span style={{ fontSize:11, color:"#7fffc4", fontFamily:"JetBrains Mono,monospace" }}>✓ No CVEs found in NVD database.</span>
+          {!cves.length ? <span style={{ fontSize:11, color:"#7fffc4", fontFamily:"JetBrains Mono,monospace" }}>{filtered>0 ? `✓ ${filtered} CVE${filtered>1?"s":""} found but fixed in your version (v${app.version}).` : "✓ No CVEs found in NVD database."}</span>
             : [...cves].sort((a,b)=>b.score-a.score).map(cve => (
             <div key={cve.id} style={{ borderLeft:`2px solid ${SEV[cve.severity]?.color}`, paddingLeft:9, marginBottom:8, paddingBottom:8, borderBottom:"1px solid rgba(255,255,255,0.04)" }}>
               <div style={{ display:"flex", alignItems:"center", gap:6, flexWrap:"wrap", marginBottom:3 }}>
                 <span style={{ fontFamily:"JetBrains Mono,monospace", fontSize:10, color:"#b0a8ff", fontWeight:500 }}>{cve.id}</span>
                 <Badge level={cve.severity} small/>
                 {kevSet.has(cve.id) && <span style={{ background:"rgba(255,143,143,0.18)", color:"#ff8f8f", fontSize:8, padding:"1px 5px", borderRadius:3, fontFamily:"JetBrains Mono,monospace", fontWeight:800 }}>KEV</span>}
+                {cve.versionMatch==="affected" && <span title={`Confirmed to affect v${app.version}`} style={{ background:"rgba(255,143,143,0.14)", color:"#ff8f8f", fontSize:8, padding:"1px 5px", borderRadius:3, fontFamily:"JetBrains Mono,monospace", fontWeight:700 }}>v{app.version} AFFECTED</span>}
+                {cve.versionMatch==="unknown" && <span title="NVD didn't specify affected versions — may not apply to your install" style={{ background:"rgba(146,146,191,0.16)", color:"#9292bf", fontSize:8, padding:"1px 5px", borderRadius:3, fontFamily:"JetBrains Mono,monospace", fontWeight:700 }}>VER?</span>}
                 <span style={{ marginLeft:"auto", fontSize:10, fontFamily:"JetBrains Mono,monospace", color:"#9292bf" }}>{cve.published}</span>
               </div>
               <ScoreBar score={cve.score}/>
               <p style={{ color:"#c2c2de", fontSize:10, margin:"5px 0 0", lineHeight:1.5, display:"-webkit-box", WebkitLineClamp:2, WebkitBoxOrient:"vertical", overflow:"hidden" }}>{cve.description}</p>
             </div>
           ))}
+          {cves.length>0 && filtered>0 && <div style={{ fontSize:10, color:"#7fffc4", fontFamily:"JetBrains Mono,monospace", marginTop:2 }}>✓ {filtered} more CVE{filtered>1?"s":""} hidden — fixed in your version (v{app.version}).</div>}
         </div>
       )}
     </div>
@@ -327,13 +378,13 @@ export default function PatchGuardPro() {
 
   const handleCVEScan = useCallback(async (app) => {
     setScanning(s => ({ ...s, [app.name]:true }));
-    const cves = await fetchCVEs(app.name);
-    setCveResults(r => ({ ...r, [app.name]:{ cves, scannedAt:new Date().toISOString() } }));
+    const { cves, filtered } = await fetchCVEs(app.name, app.version);
+    setCveResults(r => ({ ...r, [app.name]:{ cves, filtered, scannedAt:new Date().toISOString() } }));
     setScanning(s => ({ ...s, [app.name]:false }));
     const kev = cves.filter(c=>kevSet.has(c.id)).length, crit = cves.filter(c=>c.severity==="CRITICAL").length;
     if (kev)  toast(`⚠ ${app.name}: ${kev} actively-exploited CVE${kev>1?"s":""}`, "#ff8f8f");
     else if (crit) toast(`! ${app.name}: ${crit} critical CVE${crit>1?"s":""}`, "#ffb866");
-    else if (!cves.length) toast(`✓ ${app.name} — no CVEs found`);
+    else if (!cves.length) toast(filtered>0 ? `✓ ${app.name} — ${filtered} CVE${filtered>1?"s":""} fixed in v${app.version}` : `✓ ${app.name} — no CVEs found`);
   }, [kevSet, toast]);
 
   const handleScanAll = useCallback(async () => {
