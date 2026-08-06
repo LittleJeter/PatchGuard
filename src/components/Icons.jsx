@@ -48,11 +48,13 @@ const P = {
   ),
   book: (<><path d="M2 3.5h6a4 4 0 0 1 4 4v13a3 3 0 0 0-3-3H2z" /><path d="M22 3.5h-6a4 4 0 0 0-4 4v13a3 3 0 0 1 3-3h7z" /></>),
   info: (<><circle cx="12" cy="12" r="9" /><line x1="12" y1="11" x2="12" y2="16.5" /><circle cx="12" cy="7.6" r="0.7" fill="currentColor" stroke="none" /></>),
+  shieldalert: (<><path d="M12 3 L20 6 V11 C20 16 16.5 19.5 12 21 C7.5 19.5 4 16 4 11 V6 Z" /><line x1="12" y1="8.5" x2="12" y2="13" /><circle cx="12" cy="16" r="0.6" fill="currentColor" stroke="none" /></>),
+  xcircle: (<><circle cx="12" cy="12" r="9" /><line x1="9" y1="9" x2="15" y2="15" /><line x1="15" y1="9" x2="9" y2="15" /></>),
   help: (<><circle cx="12" cy="12" r="9" /><path d="M9.2 9.2a2.8 2.8 0 0 1 5.4 1c0 1.9-2.8 2.5-2.8 2.5" /><circle cx="12" cy="17" r="0.6" fill="currentColor" stroke="none" /></>),
 };
 
 // Nav-tab id → icon name.
-export const NAV_ICON = { dashboard: "dashboard", apps: "apps", cves: "alert", history: "clock", intel: "globe", learn: "book", settings: "gear" };
+export const NAV_ICON = { dashboard: "dashboard", apps: "apps", cves: "alert", history: "clock", intel: "globe", learn: "book", safe: "shieldalert", settings: "gear" };
 
 export function Icon({ name, size = 20, strokeWidth = 1.8, style }) {
   return (
