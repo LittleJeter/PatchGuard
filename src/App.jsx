@@ -21,6 +21,7 @@ const invoke = window.__TAURI__?.core?.invoke || window.__TAURI__?.tauri?.invoke
     if (cmd === "scan_installed_apps")  { await new Promise(r => setTimeout(r, 600)); return { platform:"windows", total:MOCK_APPS.length, scan_time_ms:284, apps:MOCK_APPS.map(a => _mockPatched[a.name] ? { ...a, version:_mockPatched[a.name] } : a) }; }
     if (cmd === "patch_app")            { const nm=args?.appName||"App"; const perMachine=/7-?zip|notepad|\bgit\b|python|winrar/i.test(nm); if (!args?.elevated && perMachine) return { app_name:nm, success:false, needs_elevation:true, message:"Needs administrator access to update", stdout:"" }; _mockPatched[nm]="9999.0.0"; return { app_name:nm, success:true, needs_elevation:false, message:args?.elevated?"Update applied (administrator, mock)":"Update applied (mock)", stdout:"Successfully installed" }; }
     if (cmd === "get_available_updates") return ["Google.Chrome","Mozilla.Firefox","Zoom.Zoom"];
+    if (cmd === "send_notification")    { console.info("[mock notification]", args?.title, "—", args?.body); return null; }
     if (["save_scan_results","save_settings","start_scheduler","clear_all_data"].includes(cmd)) return null;
     if (["load_scan_results","load_settings"].includes(cmd)) return null;
     if (cmd === "load_scan_history")    return [];
@@ -44,10 +45,20 @@ const MOCK_APPS = [
 ];
 
 // ─── PROXY AI CALL ───────────────────────────────────────────────────────────
-const PROXY_URL = import.meta.env.VITE_PROXY_URL || "http://localhost:8787";
-const APP_TOKEN = import.meta.env.VITE_APP_TOKEN  || "dev-token-replace-in-production";
+// Both values must be supplied at build time. There is deliberately NO fallback
+// token: a release built without VITE_APP_TOKEN would otherwise ship a token
+// that is public in this repo. Missing config disables AI instead.
+const IS_DEV     = !!import.meta.env.DEV;
+const PROXY_URL  = import.meta.env.VITE_PROXY_URL || (IS_DEV ? "http://localhost:8787" : "");
+const APP_TOKEN  = import.meta.env.VITE_APP_TOKEN || "";
+const AI_ENABLED = !!(PROXY_URL && APP_TOKEN);
 
 async function callAI(messages) {
+  if (!AI_ENABLED) throw new Error("AI is not configured in this build (missing proxy URL or app token).");
+  // Only ever send the app token to the configured proxy over TLS (localhost in dev).
+  if (!/^https:\/\//i.test(PROXY_URL) && !(IS_DEV && /^http:\/\/localhost(:\d+)?$/i.test(PROXY_URL))) {
+    throw new Error("Refusing to send credentials to a non-HTTPS proxy URL.");
+  }
   const res = await fetch(PROXY_URL, {
     method:"POST", headers:{ "Content-Type":"application/json", "X-App-Token":APP_TOKEN },
     body: JSON.stringify({ model:"claude-sonnet-5", max_tokens:1000, messages }),
@@ -270,13 +281,25 @@ async function fetchCVEs(appName, appVersion) {
   return { cves: [], filtered: 0, error: "rate_limited" };
 }
 
+// Load the CISA KEV catalog. cisa.gov sends no CORS header, so a direct fetch()
+// from the webview is blocked — the catalog MUST come from Rust (reqwest), which
+// also caches it on disk. The direct fetch is only a browser-dev fallback and is
+// expected to fail there. Returns { set, ok } so the UI can say "unavailable"
+// rather than silently implying nothing is actively exploited.
 async function fetchKEV() {
   try {
+    const cat = await invoke("fetch_kev_catalog");
+    if (cat?.cve_ids?.length) return { set: new Set(cat.cve_ids), ok: true };
+  } catch { /* fall through to the dev-only direct attempt */ }
+  try {
     const res = await fetch("https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json");
-    if (!res.ok) return new Set();
-    const data = await res.json();
-    return new Set((data.vulnerabilities||[]).map(v=>v.cveID));
-  } catch { return new Set(); }
+    if (res.ok) {
+      const data = await res.json();
+      const ids = (data.vulnerabilities || []).map(v => v.cveID);
+      if (ids.length) return { set: new Set(ids), ok: true };
+    }
+  } catch {}
+  return { set: new Set(), ok: false };
 }
 
 // ─── CONSTANTS ───────────────────────────────────────────────────────────────
@@ -490,6 +513,7 @@ export default function PatchGuardPro() {
   const [patchStatus,   setPatchStatus]   = useState({});
   const [kevSet,        setKevSet]        = useState(new Set());
   const [kevLoading,    setKevLoading]    = useState(true);
+  const [kevOk,         setKevOk]         = useState(true);
   const [availUpdates,  setAvailUpdates]  = useState([]);
   const [sysInfo,       setSysInfo]       = useState(null);
   const [tab,           setTab]           = useState("dashboard");
@@ -502,6 +526,18 @@ export default function PatchGuardPro() {
   const [cveSev,        setCveSev]        = useState("ALL");
   const [patchAll,      setPatchAll]      = useState(null);
   const toastId = useRef(0);
+  // Settings are read inside long-lived callbacks; a ref avoids stale closures.
+  const settingsRef = useRef(null);
+  useEffect(() => { settingsRef.current = settings; }, [settings]);
+
+  // OS notification, gated on the user's Settings toggles. Never throws.
+  const osNotify = useCallback(async (kind, title, body) => {
+    const s = settingsRef.current;
+    if (!s) return;
+    if (kind === "kev"      && !s.notify_on_kev)      return;
+    if (kind === "critical" && !s.notify_on_critical) return;
+    try { await invoke("send_notification", { title, body }); } catch {}
+  }, []);
 
   const toast = useCallback((msg, color="#16A34A") => {
     const id = ++toastId.current;
@@ -514,7 +550,7 @@ export default function PatchGuardPro() {
       const s = await loadSettings();
       setSettings(s);
       invoke("get_system_info").then(setSysInfo).catch(()=>{});
-      fetchKEV().then(k => { setKevSet(k); setKevLoading(false); });
+      fetchKEV().then(({ set, ok }) => { setKevSet(set); setKevOk(ok); setKevLoading(false); });
       invoke("get_available_updates").then(setAvailUpdates).catch(()=>{});
       if (s.onboarding_complete) { handleScanApps(); if (s.scan_interval_hours>0) startScheduler(s.scan_interval_hours); }
     })();
@@ -529,7 +565,7 @@ export default function PatchGuardPro() {
     setLoadingApps(false);
   }, []);
 
-  const handleCVEScan = useCallback(async (app, quiet=false) => {
+  const handleCVEScan = useCallback(async (app, quiet=false, batch=false) => {
     setScanning(s => ({ ...s, [app.name]:true }));
     const res = await fetchCVEs(app.name, app.version);
     setScanning(s => ({ ...s, [app.name]:false }));
@@ -543,30 +579,40 @@ export default function PatchGuardPro() {
     }
     const { cves, filtered } = res;
     setCveResults(r => ({ ...r, [app.name]:{ cves, filtered, scannedAt:new Date().toISOString() } }));
+    const kev = cves.filter(c=>kevSet.has(c.id)).length, crit = cves.filter(c=>c.severity==="CRITICAL").length;
     if (!quiet) {
-      const kev = cves.filter(c=>kevSet.has(c.id)).length, crit = cves.filter(c=>c.severity==="CRITICAL").length;
       if (kev)  toast(`⚠ ${app.name}: ${kev} actively-exploited CVE${kev>1?"s":""}`, "#DC2626");
       else if (crit) toast(`! ${app.name}: ${crit} critical CVE${crit>1?"s":""}`, "#EA580C");
       else if (!cves.length && !res.cached) toast(filtered>0 ? `✓ ${app.name} — ${filtered} CVE${filtered>1?"s":""} don't affect v${app.version}` : `✓ ${app.name} — no CVEs found`);
+      // In a batch the caller sends one summary notification instead of N.
+      if (!batch) {
+        if (kev)       osNotify("kev", "Actively exploited vulnerability", `${app.name} has ${kev} vulnerability${kev>1?"ies":"y"} attackers are using right now. Update it as soon as you can.`);
+        else if (crit) osNotify("critical", "Critical vulnerability found", `${app.name} has ${crit} critical issue${crit>1?"s":""}. Open PatchGuard to update it.`);
+      }
     }
-    return res;
-  }, [kevSet, toast]);
+    return { ...res, kev, crit };
+  }, [kevSet, toast, osNotify]);
 
   const handleScanAll = useCallback(async () => {
     const pending = installedApps.filter(a => !cveResults[a.name]);
     if (!pending.length) return;
     setScanAllProg({ cur:0, total:pending.length });
-    let throttled = 0;
+    let throttled = 0, kevApps = 0, critApps = 0;
     for (let i=0; i<pending.length; i++) {
-      const r = await handleCVEScan(pending[i]);
+      const r = await handleCVEScan(pending[i], false, true);
       if (r?.error === "rate_limited") throttled++;
+      if (r?.kev)       kevApps++;
+      else if (r?.crit) critApps++;
       setScanAllProg({ cur:i+1, total:pending.length });
     }
     setScanAllProg(null);
     toast(throttled > 0
       ? `Scan done — ${throttled} app${throttled>1?"s":""} still rate-limited, retry shortly`
       : `✓ Scan complete — ${installedApps.length} apps checked`, throttled>0?"#CA8A04":"#16A34A");
-  }, [installedApps, cveResults, handleCVEScan, toast]);
+    // One summary notification for the whole batch, not one per app.
+    if (kevApps)       osNotify("kev", "Actively exploited vulnerabilities", `${kevApps} app${kevApps>1?"s have":" has"} vulnerabilities attackers are using right now. Open PatchGuard to fix ${kevApps>1?"them":"it"}.`);
+    else if (critApps) osNotify("critical", "Critical vulnerabilities found", `${critApps} app${critApps>1?"s need":" needs"} a security update. Open PatchGuard to review.`);
+  }, [installedApps, cveResults, handleCVEScan, toast, osNotify]);
 
   // After a successful update: re-read the installed version (it changed on disk)
   // and re-check the app's CVEs, so a fixed app stops showing as vulnerable.
@@ -707,7 +753,6 @@ export default function PatchGuardPro() {
   return (
     <div style={{ "--acc":"#7c6ff7", "--acc2":"rgba(124,111,247,0.15)", minHeight:"100vh", backgroundColor:"#F5F7FB", backgroundImage:"radial-gradient(900px 500px at 12% -8%, rgba(124,111,247,0.10), transparent 60%), radial-gradient(700px 500px at 100% 0%, rgba(80,120,255,0.06), transparent 55%)", color:"#0F172A", fontFamily:"'Nunito Sans',system-ui,sans-serif", display:"flex", flexDirection:"column" }}>
       <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Nunito+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
         *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
         ::-webkit-scrollbar{width:3px}::-webkit-scrollbar-thumb{background:rgba(15,23,42,0.1);border-radius:2px}
         @keyframes pg-pulse{0%,100%{opacity:.2;transform:scale(.75)}50%{opacity:1;transform:scale(1.2)}}
@@ -762,7 +807,7 @@ export default function PatchGuardPro() {
             </div>
             {critC>0 && <div style={{ display:"flex", alignItems:"center", gap:5, padding:"3px 9px", borderRadius:20, background:"rgba(220,38,38,0.12)", border:"1px solid rgba(220,38,38,0.28)", fontSize:10, fontWeight:500, fontFamily:"JetBrains Mono,monospace", color:"#DC2626", marginLeft:8 }}><span style={{ width:5, height:5, borderRadius:"50%", background:"currentColor", display:"inline-block" }}/>{critC} critical</div>}
             <div style={{ marginLeft:"auto", display:"flex", gap:8, alignItems:"center" }}>
-              <div style={{ display:"flex", alignItems:"center", gap:5, padding:"3px 9px", borderRadius:20, background:"rgba(22,163,74,0.1)", border:"1px solid rgba(22,163,74,0.2)", fontSize:10, fontFamily:"JetBrains Mono,monospace", color:"#16A34A" }}><span style={{ width:5, height:5, borderRadius:"50%", background:"currentColor", display:"inline-block" }}/>{kevLoading?"Loading…":`KEV ${kevSet.size.toLocaleString()}`}<InfoTip term="KEV" size={12} onLearnMore={()=>setTab("help")}/></div>
+              <div title={!kevLoading && !kevOk ? "Couldn't load CISA's actively-exploited list — apps can't be checked against it right now" : undefined} style={{ display:"flex", alignItems:"center", gap:5, padding:"3px 9px", borderRadius:20, background:(!kevLoading&&!kevOk)?"rgba(202,138,4,0.12)":"rgba(22,163,74,0.1)", border:`1px solid ${(!kevLoading&&!kevOk)?"rgba(202,138,4,0.35)":"rgba(22,163,74,0.2)"}`, fontSize:10, fontFamily:"JetBrains Mono,monospace", color:(!kevLoading&&!kevOk)?"#CA8A04":"#16A34A" }}><span style={{ width:5, height:5, borderRadius:"50%", background:"currentColor", display:"inline-block" }}/>{kevLoading?"Loading…":kevOk?`KEV ${kevSet.size.toLocaleString()}`:"KEV unavailable"}<InfoTip term="KEV" size={12} onLearnMore={()=>setTab("help")}/></div>
               <button onClick={handleScanAll} disabled={!!scanAllProg} style={{ padding:"5px 12px", borderRadius:6, border:"1px solid rgba(15,23,42,0.2)", background:"transparent", color:"#475569", fontFamily:"'Nunito Sans',system-ui,sans-serif", fontSize:11, fontWeight:500, cursor:"pointer", opacity:scanAllProg?0.5:1 }}>⟳ Scan All</button>
               <button onClick={handlePatchAll} disabled={patchableCount===0 || patchAll?.running} title={patchableCount===0?"Scan apps first to find patchable updates":`Patch ${patchableCount} app${patchableCount===1?"":"s"}`} style={{ display:"flex", alignItems:"center", gap:6, padding:"5px 12px", borderRadius:6, border:"none", background:patchableCount===0?"rgba(15,23,42,0.05)":"linear-gradient(135deg,#8b7dff,#6d5ef0)", boxShadow:patchableCount===0?"none":"0 4px 14px rgba(109,94,240,0.35)", color:patchableCount===0?"#94A3B8":"white", fontFamily:"'Nunito Sans',system-ui,sans-serif", fontSize:11, fontWeight:600, cursor:patchableCount===0?"not-allowed":"pointer" }}><Icon name="download" size={13}/>Patch All{patchableCount>0?` · ${patchableCount}`:""}</button>
             </div>
@@ -847,7 +892,7 @@ export default function PatchGuardPro() {
                       <div style={{ height:6, background:"rgba(15,23,42,0.06)", borderRadius:3, overflow:"hidden" }}><div style={{ height:"100%", width:`${installedApps.length?Math.round(scanned/installedApps.length*100):0}%`, background:"linear-gradient(90deg,#7c6ff7,#16A34A)", borderRadius:3, transition:"width 0.3s ease" }}/></div>
                     </div>
                     {[
-                      { label:"CISA KEV feed", val:kevLoading?"Loading…":`${kevSet.size.toLocaleString()} entries`, c:kevLoading?"#64748B":"#16A34A" },
+                      { label:"CISA KEV feed", val:kevLoading?"Loading…":kevOk?`${kevSet.size.toLocaleString()} entries`:"Unavailable", c:kevLoading?"#64748B":kevOk?"#16A34A":"#CA8A04" },
                       { label:"NIST NVD",      val:"Live",                                                       c:"#16A34A" },
                       { label:"AI remediation",val:"Secure proxy",                                               c:"#16A34A" },
                       { label:"Updates waiting",val:`${availUpdates.length}`,                                     c:availUpdates.length?"#CA8A04":"#16A34A" },
@@ -950,7 +995,7 @@ export default function PatchGuardPro() {
               <div style={{ animation:"pg-fadein 0.25s ease" }}>
                 <div style={{ marginBottom:18 }}><h2 style={{ fontSize:17,fontWeight:600,letterSpacing:"-0.3px" }}>Threat Intelligence</h2><p style={{ color:"#64748B",fontSize:12,marginTop:2 }}>Live feeds · All data local · No telemetry</p></div>
                 <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:12 }}>
-                  {[{icon:"landmark",title:"CISA KEV Catalog",sub:"KNOWN EXPLOITED VULNERABILITIES",body:`CISA's catalog tracks CVEs confirmed weaponized by real attackers. Your system has ${kevExp} exposure${kevExp!==1?"s":""} out of ${kevSet.size.toLocaleString()} total entries.`,stats:[{l:"Total KEV",v:kevLoading?"…":kevSet.size.toLocaleString(),c:"#DC2626"},{l:"Your Exposure",v:kevExp,c:kevExp?"#DC2626":"#16A34A"}]},
+                  {[{icon:"landmark",title:"CISA KEV Catalog",sub:"KNOWN EXPLOITED VULNERABILITIES",body:kevOk?`CISA's catalog tracks CVEs confirmed weaponized by real attackers. Your system has ${kevExp} exposure${kevExp!==1?"s":""} out of ${kevSet.size.toLocaleString()} total entries.`:"CISA's catalog couldn't be loaded, so apps can't be checked against the actively-exploited list right now. Severity scores are unaffected. It retries on next launch.",stats:[{l:"Total KEV",v:kevLoading?"…":kevOk?kevSet.size.toLocaleString():"—",c:kevOk?"#DC2626":"#CA8A04"},{l:"Your Exposure",v:kevOk?kevExp:"—",c:!kevOk?"#CA8A04":kevExp?"#DC2626":"#16A34A"}]},
                    {icon:"database",title:"NIST NVD",sub:"NATIONAL VULNERABILITY DATABASE",body:"All CVE data is queried live from the NVD. CVSS v3.1 scores, CWE weakness codes, and publication dates included. No local database needed.",stats:[{l:"CVEs Found",v:allCVEs.length,c:"#6D28D9"},{l:"Apps Scanned",v:scanned,c:"#16A34A"}]},
                    {icon:"sparkle",title:"Claude AI",sub:"SECURE PROXY · API KEY NOT IN APP",body:"Remediation analysis routes through a Cloudflare Worker — validated, rate-limited (20/hr), and server-side system-prompt injected. The API key never touches this app.",stats:[{l:"Rate Limit",v:"20 / hr",c:"#16A34A"},{l:"Key Exposed",v:"Never",c:"#16A34A"}]},
                    {icon:"download",title:"winget / brew",sub:"ONE-CLICK PATCHING",body:"Package IDs pass a strict allowlist regex before reaching the shell. --disable-interactivity prevents UAC prompt injection. Stdout capped at 4 KB.",stats:[{l:"Validation",v:"Strict",c:"#16A34A"},{l:"Shell Safe",v:"Yes",c:"#16A34A"}]},

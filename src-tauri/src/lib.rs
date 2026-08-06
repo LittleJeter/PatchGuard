@@ -533,6 +533,96 @@ fn resolve_winget_id(name: String) -> Option<String> {
     match_winget_id(&name)
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct KevCatalog {
+    pub cve_ids: Vec<String>,
+    /// Unix seconds when this catalog was fetched.
+    pub fetched_at: u64,
+    /// True when served from the on-disk cache rather than a live fetch.
+    pub cached: bool,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Fetch the CISA KEV catalog.
+///
+/// This MUST happen in Rust: cisa.gov serves the feed without an
+/// `Access-Control-Allow-Origin` header, so a `fetch()` from the webview is
+/// blocked by CORS and silently yields an empty catalog (every app then looks
+/// "not actively exploited"). reqwest is not subject to CORS.
+///
+/// Cached on disk for 12h — the catalog changes at most daily and is ~2 MB.
+#[tauri::command]
+async fn fetch_kev_catalog(app_handle: AppHandle) -> Result<KevCatalog, String> {
+    const KEV_URL: &str = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
+    const TTL: u64 = 12 * 3600;
+    let path = data_dir(&app_handle).join("kev_cache.json");
+
+    if let Some(cached) = read_json::<KevCatalog>(&path) {
+        if now_secs().saturating_sub(cached.fetched_at) < TTL && !cached.cve_ids.is_empty() {
+            return Ok(KevCatalog { cached: true, ..cached });
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .user_agent(format!("PatchGuard-Pro/{}", app_handle.package_info().version))
+        .timeout(std::time::Duration::from_secs(30))
+        .build().map_err(|e| e.to_string())?;
+
+    let resp = client.get(KEV_URL).send().await
+        .map_err(|e| format!("Could not reach CISA: {}", e))?;
+    if !resp.status().is_success() {
+        // Serve a stale cache rather than pretending nothing is exploited.
+        if let Some(stale) = read_json::<KevCatalog>(&path) {
+            if !stale.cve_ids.is_empty() { return Ok(KevCatalog { cached: true, ..stale }); }
+        }
+        return Err(format!("CISA returned HTTP {}", resp.status().as_u16()));
+    }
+
+    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let cve_ids: Vec<String> = json["vulnerabilities"].as_array()
+        .map(|v| v.iter().filter_map(|x| x["cveID"].as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if cve_ids.is_empty() { return Err("CISA feed contained no entries".into()); }
+
+    let catalog = KevCatalog { cve_ids, fetched_at: now_secs(), cached: false };
+    let _ = write_json(&path, &catalog);
+    Ok(catalog)
+}
+
+/// Strip control characters and clamp length. Notification text can embed app
+/// names and NVD-sourced CVE text — untrusted external data — so it is sanitized
+/// before reaching the OS notification layer.
+fn sanitize_notification_text(s: &str, max: usize) -> String {
+    let cleaned: String = s.chars()
+        .filter(|c| !c.is_control() && *c != '\u{200B}' && *c != '\u{FEFF}')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > max {
+        trimmed.chars().take(max.saturating_sub(1)).collect::<String>() + "…"
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Show an OS notification. Title/body are sanitized and length-capped.
+#[tauri::command]
+fn send_notification(app: tauri::AppHandle, title: String, body: String) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    let title = sanitize_notification_text(&title, 100);
+    let body  = sanitize_notification_text(&body, 300);
+    if title.is_empty() { return Err("Notification title must not be empty".into()); }
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .map_err(|e| format!("Failed to show notification: {}", e))
+}
+
 #[tauri::command]
 async fn get_available_updates() -> Result<Vec<String>, String> {
     #[cfg(target_os = "windows")]
@@ -647,6 +737,7 @@ async fn start_scheduler(app_handle: AppHandle, interval_hours: u32) -> Result<(
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let app_handle = app.handle().clone();
             let settings: UserSettings = read_json(&data_dir(&app_handle).join("settings.json")).unwrap_or_default();
@@ -685,7 +776,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             scan_installed_apps, get_system_info, patch_app, get_available_updates,
-            resolve_winget_id,
+            resolve_winget_id, send_notification, fetch_kev_catalog,
             open_url, save_scan_results, load_scan_results, load_scan_history,
             save_settings, load_settings, clear_all_data, check_for_updates, start_scheduler,
         ])
@@ -784,6 +875,20 @@ mod tests {
         assert_eq!(match_winget_id("Digital Editions"), None);
         assert_eq!(match_winget_id("Some Unknown Vendor Tool"), None);
         assert_eq!(match_winget_id(""), None);
+    }
+
+    // ── notification sanitizing ───────────────────────────────────────────────
+
+    #[test] fn notification_text_strips_control_chars_and_truncates() {
+        assert_eq!(sanitize_notification_text("Chrome\n\r\thas issues", 100), "Chromehas issues");
+        assert_eq!(sanitize_notification_text("  padded  ", 100), "padded");
+        assert_eq!(sanitize_notification_text("abc\u{200B}def", 100), "abcdef");
+        assert_eq!(sanitize_notification_text("\u{0}\u{1}evil", 100), "evil");
+        let long = "a".repeat(500);
+        let out = sanitize_notification_text(&long, 100);
+        assert_eq!(out.chars().count(), 100);
+        assert!(out.ends_with('…'));
+        assert_eq!(sanitize_notification_text("", 100), "");
     }
 
     #[test] fn winget_tokenize_splits_on_punctuation_and_digits() {
