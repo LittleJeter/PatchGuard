@@ -30,8 +30,11 @@ export default function SettingsPanel({ settings, onSettingsChange, notify }) {
   const [updateInfo, setUpdate]   = useState(null);
   const [checking, setChecking]   = useState(false);
   const [clearConfirm, setCC]     = useState(false);
+  const [nvdKey, setNvdKey]       = useState(() => (typeof localStorage !== "undefined" ? localStorage.getItem("pg_nvd_key") || "" : ""));
 
   const upd = (k, v) => { setLocal(s => ({ ...s, [k]: v })); setDirty(true); };
+  // NVD key lives in localStorage (not the synced settings), read live by the scanner.
+  const saveNvdKey = v => { setNvdKey(v); try { v.trim() ? localStorage.setItem("pg_nvd_key", v.trim()) : localStorage.removeItem("pg_nvd_key"); } catch {} };
 
   const handleSave = async () => {
     await saveSettings(local);
@@ -72,6 +75,16 @@ export default function SettingsPanel({ settings, onSettingsChange, notify }) {
           </div>
         </div>
         <Toggle value={local.auto_patch} onChange={v => upd("auto_patch",v)} label="Auto-patch on scan" sub="Silently run winget/brew upgrades when vulnerabilities are found"/>
+      </Section>
+
+      <Section title="Scan Speed (optional)">
+        <div style={{ padding:"12px 0" }}>
+          <div style={{ fontSize:13,color:"#0F172A",fontWeight:500,marginBottom:4 }}>NVD API key</div>
+          <div style={{ fontSize:11,color:"#64748B",marginBottom:9,lineHeight:1.55 }}>Without a key, scans are paced to ~1 app every 6 seconds to respect NVD's free rate limit. A free key speeds scanning up roughly 8×. Get one at <span style={{ fontFamily:"JetBrains Mono,monospace",color:"#6D28D9" }}>nvd.nist.gov/developers/request-an-api-key</span> — it's stored only on this device.</div>
+          <input type="password" value={nvdKey} onChange={e => saveNvdKey(e.target.value)} placeholder="Paste your NVD API key (optional)"
+            style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.12)",color:"#0F172A",padding:"8px 12px",borderRadius:7,fontFamily:"JetBrains Mono,monospace",fontSize:12,width:"100%",outline:"none" }}/>
+          {nvdKey.trim() && <div style={{ fontSize:11,color:"#16A34A",marginTop:6,fontFamily:"JetBrains Mono,monospace" }}>✓ Key saved — faster scanning enabled</div>}
+        </div>
       </Section>
 
       <Section title="Notifications">

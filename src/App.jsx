@@ -186,23 +186,85 @@ function versionStatus(v, cve, groups) {
 }
 
 // ─── CVE + KEV ───────────────────────────────────────────────────────────────
-async function fetchCVEs(appName, appVersion) {
+// NVD throttles unauthenticated callers to ~5 requests / 30s (rolling); with a
+// free API key it's ~50 / 30s. We (1) cache results per app+version, (2) pace
+// requests so we never trip the limit, and (3) back off + retry on 429/403 —
+// so a throttled lookup is reported as an error, never a false "SAFE".
+const nvdKey = () => import.meta.env.VITE_NVD_API_KEY
+  || (typeof localStorage !== "undefined" ? (localStorage.getItem("pg_nvd_key") || "") : "");
+const NVD_INTERVAL = () => nvdKey() ? 800 : 6200;  // ms between live NVD requests
+const CVE_TTL = 12 * 3600 * 1000;                   // cache freshness: 12 hours
+const CVE_CACHE_MAX = 300;
+
+// Serialized pacing gate — cache hits skip it, so repeat scans stay instant.
+let _nvdChain = Promise.resolve(), _nvdLast = 0;
+function nvdGate() {
+  const p = _nvdChain.then(async () => {
+    const wait = Math.max(0, _nvdLast + NVD_INTERVAL() - Date.now());
+    if (wait) await new Promise(r => setTimeout(r, wait));
+    _nvdLast = Date.now();
+  });
+  _nvdChain = p.catch(() => {});
+  return p;
+}
+
+const cveCacheKey = (name, version) => `${name}@@${version || ""}`;
+function cveCacheGet(name, version) {
   try {
-    const kw = appName.replace(/\d+\.[\d.]+/,"").replace(/[()]/g,"").trim();
-    const res = await fetch(`https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=${encodeURIComponent(kw)}&resultsPerPage=20`);
-    if (!res.ok) return { cves:[], filtered:0 };
-    const data = await res.json();
-    const groups = appCpeGroups(appName); // app's CPE product, for cross-product filtering
-    const all = (data.vulnerabilities||[]).map(v => {
-      const cve = v.cve, m = cve.metrics?.cvssMetricV31?.[0]||cve.metrics?.cvssMetricV30?.[0]||cve.metrics?.cvssMetricV2?.[0];
-      const score = m?.cvssData?.baseScore||0;
-      const severity = score>=9?"CRITICAL":score>=7?"HIGH":score>=4?"MEDIUM":score>0?"LOW":"NONE";
-      return { id:cve.id, score, severity, description:cve.descriptions?.find(d=>d.lang==="en")?.value||"", published:cve.published?.split("T")[0]||"", versionMatch:versionStatus(appVersion, cve, groups) };
+    const c = JSON.parse(localStorage.getItem("pg_cve_cache") || "{}");
+    const e = c[cveCacheKey(name, version)];
+    if (e && Date.now() - e.at < CVE_TTL) return e;
+  } catch {}
+  return null;
+}
+function cveCachePut(name, version, data) {
+  try {
+    const c = JSON.parse(localStorage.getItem("pg_cve_cache") || "{}");
+    c[cveCacheKey(name, version)] = { cves: data.cves, filtered: data.filtered, at: Date.now() };
+    const keys = Object.keys(c);
+    if (keys.length > CVE_CACHE_MAX) keys.sort((a, b) => c[a].at - c[b].at).slice(0, keys.length - CVE_CACHE_MAX).forEach(k => delete c[k]);
+    localStorage.setItem("pg_cve_cache", JSON.stringify(c));
+  } catch {}
+}
+
+// Returns { cves, filtered, error, cached }. error ∈ null | "rate_limited" | "network" | "http_<code>".
+async function fetchCVEs(appName, appVersion) {
+  const hit = cveCacheGet(appName, appVersion);
+  if (hit) return { cves: hit.cves, filtered: hit.filtered, error: null, cached: true };
+
+  const kw = appName.replace(/\d+\.[\d.]+/, "").replace(/[()]/g, "").trim();
+  const url = `https://services.nvd.nist.gov/rest/json/cves/2.0?keywordSearch=${encodeURIComponent(kw)}&resultsPerPage=20`;
+  const key = nvdKey();
+  const opts = key ? { headers: { apiKey: key } } : undefined;
+  const groups = appCpeGroups(appName); // app's CPE product, for cross-product filtering
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await nvdGate();
+    let res;
+    try { res = await fetch(url, opts); }
+    catch { return { cves: [], filtered: 0, error: "network" }; }
+
+    if (res.status === 429 || res.status === 403) {
+      const ra = parseInt(res.headers.get("Retry-After") || "", 10);
+      if (attempt < 2) { await new Promise(r => setTimeout(r, Number.isFinite(ra) ? ra * 1000 : (attempt + 1) * 8000)); continue; }
+      return { cves: [], filtered: 0, error: "rate_limited" };
+    }
+    if (!res.ok) return { cves: [], filtered: 0, error: `http_${res.status}` };
+
+    let data; try { data = await res.json(); } catch { return { cves: [], filtered: 0, error: "network" }; }
+    const all = (data.vulnerabilities || []).map(v => {
+      const cve = v.cve, m = cve.metrics?.cvssMetricV31?.[0] || cve.metrics?.cvssMetricV30?.[0] || cve.metrics?.cvssMetricV2?.[0];
+      const score = m?.cvssData?.baseScore || 0;
+      const severity = score >= 9 ? "CRITICAL" : score >= 7 ? "HIGH" : score >= 4 ? "MEDIUM" : score > 0 ? "LOW" : "NONE";
+      return { id: cve.id, score, severity, description: cve.descriptions?.find(d => d.lang === "en")?.value || "", published: cve.published?.split("T")[0] || "", versionMatch: versionStatus(appVersion, cve, groups) };
     });
     // Drop CVEs that don't affect this install — version provably fixed, or a different product.
     const cves = all.filter(c => c.versionMatch !== "not-affected");
-    return { cves, filtered: all.length - cves.length };
-  } catch { return { cves:[], filtered:0 }; }
+    const result = { cves, filtered: all.length - cves.length };
+    cveCachePut(appName, appVersion, result);
+    return { ...result, error: null };
+  }
+  return { cves: [], filtered: 0, error: "rate_limited" };
 }
 
 async function fetchKEV() {
@@ -466,22 +528,39 @@ export default function PatchGuardPro() {
 
   const handleCVEScan = useCallback(async (app) => {
     setScanning(s => ({ ...s, [app.name]:true }));
-    const { cves, filtered } = await fetchCVEs(app.name, app.version);
-    setCveResults(r => ({ ...r, [app.name]:{ cves, filtered, scannedAt:new Date().toISOString() } }));
+    const res = await fetchCVEs(app.name, app.version);
     setScanning(s => ({ ...s, [app.name]:false }));
+    // On a throttle/network error, don't store a result — a missing scan is
+    // honest ("still needs scanning"), a stored empty result is a false "SAFE".
+    if (res.error) {
+      toast(res.error==="rate_limited"
+        ? `⏳ ${app.name}: NVD is rate-limiting — try again in a moment`
+        : `⚠ ${app.name}: couldn't reach NVD, not scanned`, "#CA8A04");
+      return res;
+    }
+    const { cves, filtered } = res;
+    setCveResults(r => ({ ...r, [app.name]:{ cves, filtered, scannedAt:new Date().toISOString() } }));
     const kev = cves.filter(c=>kevSet.has(c.id)).length, crit = cves.filter(c=>c.severity==="CRITICAL").length;
     if (kev)  toast(`⚠ ${app.name}: ${kev} actively-exploited CVE${kev>1?"s":""}`, "#DC2626");
     else if (crit) toast(`! ${app.name}: ${crit} critical CVE${crit>1?"s":""}`, "#EA580C");
-    else if (!cves.length) toast(filtered>0 ? `✓ ${app.name} — ${filtered} CVE${filtered>1?"s":""} don't affect v${app.version}` : `✓ ${app.name} — no CVEs found`);
+    else if (!cves.length && !res.cached) toast(filtered>0 ? `✓ ${app.name} — ${filtered} CVE${filtered>1?"s":""} don't affect v${app.version}` : `✓ ${app.name} — no CVEs found`);
+    return res;
   }, [kevSet, toast]);
 
   const handleScanAll = useCallback(async () => {
     const pending = installedApps.filter(a => !cveResults[a.name]);
     if (!pending.length) return;
     setScanAllProg({ cur:0, total:pending.length });
-    for (let i=0; i<pending.length; i++) { await handleCVEScan(pending[i]); setScanAllProg({ cur:i+1, total:pending.length }); }
+    let throttled = 0;
+    for (let i=0; i<pending.length; i++) {
+      const r = await handleCVEScan(pending[i]);
+      if (r?.error === "rate_limited") throttled++;
+      setScanAllProg({ cur:i+1, total:pending.length });
+    }
     setScanAllProg(null);
-    toast(`✓ Scan complete — ${installedApps.length} apps checked`);
+    toast(throttled > 0
+      ? `Scan done — ${throttled} app${throttled>1?"s":""} still rate-limited, retry shortly`
+      : `✓ Scan complete — ${installedApps.length} apps checked`, throttled>0?"#CA8A04":"#16A34A");
   }, [installedApps, cveResults, handleCVEScan, toast]);
 
   const handlePatch = useCallback(async (app, elevated=false) => {
