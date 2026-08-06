@@ -16,7 +16,7 @@ const invoke = window.__TAURI__?.core?.invoke || window.__TAURI__?.tauri?.invoke
   || (async (cmd, args) => {
     if (cmd === "get_system_info")      return { os:"windows", os_version:"Windows 11", arch:"x86_64", hostname:"MY-PC", username:"User", winget_available:true, brew_available:false };
     if (cmd === "scan_installed_apps")  { await new Promise(r => setTimeout(r, 600)); return { platform:"windows", total:MOCK_APPS.length, scan_time_ms:284, apps:MOCK_APPS }; }
-    if (cmd === "patch_app")            return { app_name:args?.appName||"App", success:true, message:"Update applied (mock)", stdout:"Successfully installed" };
+    if (cmd === "patch_app")            { const nm=args?.appName||"App"; const perMachine=/7-?zip|notepad|\bgit\b|python|winrar/i.test(nm); if (!args?.elevated && perMachine) return { app_name:nm, success:false, needs_elevation:true, message:"Needs administrator access to update", stdout:"" }; return { app_name:nm, success:true, needs_elevation:false, message:args?.elevated?"Update applied (administrator, mock)":"Update applied (mock)", stdout:"Successfully installed" }; }
     if (cmd === "get_available_updates") return ["Google.Chrome","Mozilla.Firefox","Zoom.Zoom"];
     if (["save_scan_results","save_settings","start_scheduler","clear_all_data"].includes(cmd)) return null;
     if (["load_scan_results","load_settings"].includes(cmd)) return null;
@@ -294,14 +294,15 @@ function AIModal({ app, cves, kevSet, onClose }) {
 
 // ─── PATCH ALL MODAL ─────────────────────────────────────────────────────────
 const PATCH_STATUS = {
-  pending:  { c:"#64748B", label:"Queued"   },
-  patching: { c:"#6D28D9", label:"Patching" },
-  done:     { c:"#16A34A", label:"Updated"  },
-  failed:   { c:"#CA8A04", label:"No update"},
+  pending:     { c:"#64748B", label:"Queued"      },
+  patching:    { c:"#6D28D9", label:"Patching"    },
+  done:        { c:"#16A34A", label:"Updated"     },
+  needs_admin: { c:"#CA8A04", label:"Needs admin" },
+  failed:      { c:"#DC2626", label:"Failed"      },
 };
-function PatchAllModal({ state, onClose }) {
+function PatchAllModal({ state, onClose, onRetry }) {
   const { items, running, summary } = state;
-  const done = items.filter(i => i.status==="done" || i.status==="failed").length;
+  const done = items.filter(i => i.status==="done" || i.status==="failed" || i.status==="needs_admin").length;
   const pct = Math.round((done/items.length)*100);
   return (
     <div style={{ position:"fixed", inset:0, background:"rgba(15,23,42,0.4)", zIndex:300, display:"flex", alignItems:"center", justifyContent:"center", padding:20, backdropFilter:"blur(10px)" }} onClick={running?undefined:onClose}>
@@ -328,8 +329,9 @@ function PatchAllModal({ state, onClose }) {
               <div key={it.name} style={{ display:"flex", alignItems:"center", gap:10, padding:"8px 11px", background:"rgba(15,23,42,0.025)", border:`1px solid ${it.status==="patching"?"rgba(124,111,247,0.3)":"rgba(15,23,42,0.06)"}`, borderRadius:7 }}>
                 <span style={{ width:16, display:"flex", justifyContent:"center", flexShrink:0 }}>
                   {it.status==="patching" ? <Dots/>
-                    : it.status==="done"   ? <span style={{ color:"#16A34A" }}><Icon name="check" size={15}/></span>
-                    : it.status==="failed" ? <span style={{ color:"#CA8A04", fontSize:13, fontWeight:700 }}>—</span>
+                    : it.status==="done"        ? <span style={{ color:"#16A34A" }}><Icon name="check" size={15}/></span>
+                    : it.status==="needs_admin" ? <span style={{ color:"#CA8A04" }}><Icon name="shieldalert" size={14}/></span>
+                    : it.status==="failed"      ? <span style={{ color:"#DC2626", fontSize:13, fontWeight:700 }}>—</span>
                     : <span style={{ width:6, height:6, borderRadius:"50%", background:"#64748B" }}/>}
                 </span>
                 <div style={{ flex:1, minWidth:0 }}>
@@ -344,8 +346,11 @@ function PatchAllModal({ state, onClose }) {
         <div style={{ padding:"12px 19px 15px", borderTop:"1px solid rgba(15,23,42,0.08)", display:"flex", justifyContent:"space-between", alignItems:"center" }}>
           {running
             ? <span style={{ fontSize:11, color:"#64748B", fontFamily:"JetBrains Mono,monospace" }}>Patching sequentially — please wait…</span>
-            : <span style={{ fontSize:12, fontFamily:"JetBrains Mono,monospace", color:"#475569" }}><span style={{ color:"#16A34A", fontWeight:700 }}>{summary?.ok||0} updated</span>{summary?.fail?<span style={{ color:"#CA8A04" }}> · {summary.fail} unchanged</span>:null}</span>}
-          <button onClick={onClose} disabled={running} style={{ background:running?"rgba(15,23,42,0.05)":"linear-gradient(135deg,#8b7dff,#6d5ef0)", border:"none", color:running?"#94A3B8":"white", boxShadow:running?"none":"0 4px 14px rgba(109,94,240,0.35)", padding:"7px 18px", borderRadius:7, cursor:running?"not-allowed":"pointer", fontFamily:"inherit", fontWeight:600, fontSize:12 }}>{running?"Working…":"Done"}</button>
+            : <span style={{ fontSize:12, fontFamily:"JetBrains Mono,monospace", color:"#475569" }}><span style={{ color:"#16A34A", fontWeight:700 }}>{summary?.ok||0} updated</span>{summary?.needsAdmin?<span style={{ color:"#CA8A04" }}> · {summary.needsAdmin} need admin</span>:null}{summary?.fail?<span style={{ color:"#DC2626" }}> · {summary.fail} failed</span>:null}</span>}
+          <div style={{ display:"flex", gap:8 }}>
+            {!running && summary?.needsAdmin>0 && <button onClick={onRetry} title="Re-run the apps that need administrator access — you'll be asked to approve" style={{ display:"flex", alignItems:"center", gap:6, background:"linear-gradient(135deg,#eab308,#ca8a04)", border:"none", color:"white", boxShadow:"0 4px 14px rgba(202,138,4,0.3)", padding:"7px 14px", borderRadius:7, cursor:"pointer", fontFamily:"inherit", fontWeight:600, fontSize:12 }}><Icon name="shieldalert" size={13}/>Retry {summary.needsAdmin} as admin ↗</button>}
+            <button onClick={onClose} disabled={running} style={{ background:running?"rgba(15,23,42,0.05)":"linear-gradient(135deg,#8b7dff,#6d5ef0)", border:"none", color:running?"#94A3B8":"white", boxShadow:running?"none":"0 4px 14px rgba(109,94,240,0.35)", padding:"7px 18px", borderRadius:7, cursor:running?"not-allowed":"pointer", fontFamily:"inherit", fontWeight:600, fontSize:12 }}>{running?"Working…":"Done"}</button>
+          </div>
         </div>
       </div>
     </div>
@@ -353,7 +358,7 @@ function PatchAllModal({ state, onClose }) {
 }
 
 // ─── APP ROW ─────────────────────────────────────────────────────────────────
-function AppRow({ app, cveResult, scanning, patching, onScan, onPatch, onAI, kevSet, availableUpdates }) {
+function AppRow({ app, cveResult, scanning, patching, needsAdmin, onScan, onPatch, onAI, kevSet, availableUpdates }) {
   const [expanded, setExpanded] = useState(false);
   const cves = cveResult?.cves||[];
   const filtered = cveResult?.filtered||0;
@@ -378,7 +383,9 @@ function AppRow({ app, cveResult, scanning, patching, onScan, onPatch, onAI, kev
         <div style={{ display:"flex", alignItems:"center", gap:6, flexShrink:0 }}>
           {cveResult && <><Badge level={sev}/><span style={{ fontSize:10, fontFamily:"JetBrains Mono,monospace", color:"#64748B", minWidth:13, textAlign:"center" }}>{cves.length}</span><button onClick={()=>setExpanded(e=>!e)} style={{ background:"rgba(15,23,42,0.04)", border:"1px solid rgba(15,23,42,0.08)", color:"#64748B", width:21, height:21, borderRadius:5, cursor:"pointer", fontSize:9, display:"flex", alignItems:"center", justifyContent:"center" }}>{expanded?"▲":"▼"}</button></>}
           {cveResult && cves.length>0 && <button onClick={()=>onAI(app,cves)} style={{ background:"rgba(124,111,247,0.1)", border:"1px solid rgba(124,111,247,0.3)", color:"#6D28D9", padding:"4px 8px", borderRadius:5, cursor:"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace" }}>AI ✦</button>}
-          {cveResult && cves.length>0 && app.winget_id && <button onClick={()=>onPatch(app)} disabled={patching} style={{ background:"rgba(22,163,74,0.1)", border:"1px solid rgba(22,163,74,0.26)", color:"#16A34A", padding:"4px 9px", borderRadius:5, cursor:patching?"not-allowed":"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace", opacity:patching?0.6:1 }}>{patching?<Dots/>:"Patch"}</button>}
+          {cveResult && cves.length>0 && app.winget_id && (needsAdmin
+            ? <button onClick={()=>onPatch(app,true)} disabled={patching} title="This app needs administrator access — you'll be asked to approve it" style={{ background:"rgba(202,138,4,0.12)", border:"1px solid rgba(202,138,4,0.4)", color:"#CA8A04", padding:"4px 9px", borderRadius:5, cursor:patching?"not-allowed":"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace", opacity:patching?0.6:1, whiteSpace:"nowrap" }}>{patching?<Dots/>:"Retry as admin ↗"}</button>
+            : <button onClick={()=>onPatch(app,false)} disabled={patching} style={{ background:"rgba(22,163,74,0.1)", border:"1px solid rgba(22,163,74,0.26)", color:"#16A34A", padding:"4px 9px", borderRadius:5, cursor:patching?"not-allowed":"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace", opacity:patching?0.6:1 }}>{patching?<Dots/>:"Patch"}</button>)}
           {!cveResult && !scanning && <button onClick={()=>onScan(app)} style={{ background:"rgba(124,111,247,0.1)", border:"1px solid rgba(124,111,247,0.3)", color:"#6D28D9", padding:"4px 11px", borderRadius:6, cursor:"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace" }}>Scan</button>}
           {scanning && <Dots/>}
         </div>
@@ -415,6 +422,7 @@ export default function PatchGuardPro() {
   const [cveResults,    setCveResults]    = useState({});
   const [scanning,      setScanning]      = useState({});
   const [patching,      setPatching]      = useState({});
+  const [patchStatus,   setPatchStatus]   = useState({});
   const [kevSet,        setKevSet]        = useState(new Set());
   const [kevLoading,    setKevLoading]    = useState(true);
   const [availUpdates,  setAvailUpdates]  = useState([]);
@@ -476,38 +484,64 @@ export default function PatchGuardPro() {
     toast(`✓ Scan complete — ${installedApps.length} apps checked`);
   }, [installedApps, cveResults, handleCVEScan, toast]);
 
-  const handlePatch = useCallback(async (app) => {
+  const handlePatch = useCallback(async (app, elevated=false) => {
     setPatching(p => ({ ...p, [app.name]:true }));
     try {
-      const r = await invoke("patch_app", { appName:app.name, wingetId:app.winget_id });
-      if (r.success) toast(`✓ ${app.name} patched`, "#16A34A");
-      else toast(`✗ ${app.name}: ${r.message}`, "#CA8A04");
+      const r = await invoke("patch_app", { appName:app.name, wingetId:app.winget_id, elevated });
+      if (r.success) { toast(`✓ ${app.name} updated`, "#16A34A"); setPatchStatus(s => { const n={...s}; delete n[app.name]; return n; }); }
+      else if (r.needs_elevation) { setPatchStatus(s => ({ ...s, [app.name]:"needs_admin" })); toast(`${app.name} needs administrator access`, "#CA8A04"); }
+      else { setPatchStatus(s => { const n={...s}; delete n[app.name]; return n; }); toast(`${app.name}: ${r.message}`, "#CA8A04"); }
     } catch(e) { toast(`✗ Patch failed: ${e}`, "#DC2626"); }
     setPatching(p => ({ ...p, [app.name]:false }));
   }, [toast]);
 
-  // Queue every patchable, vulnerable app and run winget/brew sequentially with a progress modal.
+  // Run a list of {name,winget_id} through patch_app sequentially, updating the modal.
+  // `elevated` is passed through so a follow-up "Retry as admin" pass can re-run only the
+  // apps that came back needing elevation.
+  const runPatchQueue = useCallback(async (targets, elevated) => {
+    let ok=0, needsAdmin=0, fail=0;
+    for (const t of targets) {
+      setPatchAll(p => p && ({ ...p, items:p.items.map(it => it.name===t.name ? { ...it, status:"patching" } : it) }));
+      setPatching(pp => ({ ...pp, [t.name]:true }));
+      let status="failed", message="";
+      try {
+        const r = await invoke("patch_app", { appName:t.name, wingetId:t.winget_id, elevated });
+        message = r?.message || "";
+        status = r?.success ? "done" : r?.needs_elevation ? "needs_admin" : "failed";
+      } catch(e) { message = String(e); }
+      status==="done" ? ok++ : status==="needs_admin" ? needsAdmin++ : fail++;
+      setPatchStatus(s => { const n={...s}; if (status==="needs_admin") n[t.name]="needs_admin"; else delete n[t.name]; return n; });
+      setPatchAll(p => p && ({ ...p, items:p.items.map(it => it.name===t.name ? { ...it, status, message } : it) }));
+      setPatching(pp => ({ ...pp, [t.name]:false }));
+    }
+    return { ok, needsAdmin, fail };
+  }, []);
+
+  // Queue every patchable, vulnerable app and run them with a progress modal.
   const handlePatchAll = useCallback(async () => {
     const candidates = installedApps.filter(a => a.winget_id && cveResults[a.name]?.cves?.length>0);
     if (!candidates.length) { toast("No patchable vulnerable apps to update", "#CA8A04"); return; }
     const items = candidates.map(a => ({ name:a.name, version:a.version, winget_id:a.winget_id, status:"pending", message:"" }));
     setPatchAll({ items, running:true, summary:null });
-    let ok=0, fail=0;
-    for (let i=0; i<items.length; i++) {
-      setPatchAll(p => p && ({ ...p, items:p.items.map((it,j)=> j===i?{ ...it, status:"patching" }:it) }));
-      setPatching(pp => ({ ...pp, [items[i].name]:true }));
-      let success=false, message="";
-      try {
-        const r = await invoke("patch_app", { appName:items[i].name, wingetId:items[i].winget_id });
-        success = !!r?.success; message = r?.message || "";
-      } catch(e) { message = String(e); }
-      success ? ok++ : fail++;
-      setPatchAll(p => p && ({ ...p, items:p.items.map((it,j)=> j===i?{ ...it, status:success?"done":"failed", message }:it) }));
-      setPatching(pp => ({ ...pp, [items[i].name]:false }));
-    }
-    setPatchAll(p => p && ({ ...p, running:false, summary:{ ok, fail, total:items.length } }));
-    toast(`Patch All complete — ${ok} updated${fail?`, ${fail} unchanged`:""}`, fail?"#CA8A04":"#16A34A");
-  }, [installedApps, cveResults, toast]);
+    const { ok, needsAdmin, fail } = await runPatchQueue(items, false);
+    setPatchAll(p => p && ({ ...p, running:false, summary:{ ok, needsAdmin, fail, total:items.length } }));
+    toast(`Patch All — ${ok} updated${needsAdmin?`, ${needsAdmin} need admin`:""}${fail?`, ${fail} failed`:""}`, (needsAdmin||fail)?"#CA8A04":"#16A34A");
+  }, [installedApps, cveResults, toast, runPatchQueue]);
+
+  // "Retry as admin" — re-run only the apps that came back needing elevation.
+  const handleRetryElevated = useCallback(async () => {
+    const targets = (patchAll?.items || []).filter(it => it.status==="needs_admin")
+      .map(it => ({ name:it.name, winget_id:it.winget_id }));
+    if (!targets.length) return;
+    setPatchAll(p => p && ({ ...p, running:true, summary:null }));
+    const { ok, needsAdmin, fail } = await runPatchQueue(targets, true);
+    setPatchAll(p => {
+      if (!p) return p;
+      const done = p.items.filter(it => it.status==="done").length;
+      return { ...p, running:false, summary:{ ok:done, needsAdmin, fail, total:p.items.length } };
+    });
+    toast(ok>0 ? `✓ ${ok} updated as administrator` : "Elevated update didn't complete", ok>0?"#16A34A":"#CA8A04");
+  }, [patchAll, toast, runPatchQueue]);
 
   const handleOnboardingComplete = useCallback(async (cfg) => {
     const merged = { ...defaultSettings(), ...cfg, onboarding_complete:true };
@@ -588,7 +622,7 @@ export default function PatchGuardPro() {
       </div>
 
       {aiTarget && <AIModal app={aiTarget.app} cves={aiTarget.cves} kevSet={kevSet} onClose={()=>setAiTarget(null)}/>}
-      {patchAll && <PatchAllModal state={patchAll} onClose={()=>setPatchAll(null)}/>}
+      {patchAll && <PatchAllModal state={patchAll} onClose={()=>setPatchAll(null)} onRetry={handleRetryElevated}/>}
 
       {/* LAYOUT */}
       <div style={{ display:"flex", flex:1, overflow:"hidden" }}>
@@ -739,7 +773,7 @@ export default function PatchGuardPro() {
                   </div>
                 </div>
                 {scanAllProg && <div style={{ marginBottom:10,background:"rgba(15,23,42,0.04)",borderRadius:2,height:3,overflow:"hidden" }}><div style={{ height:"100%",background:"linear-gradient(90deg,#4f46e5,#7c3aed)",width:`${(scanAllProg.cur/scanAllProg.total)*100}%`,transition:"width 0.3s ease" }}/></div>}
-                {filteredApps.map(app => <AppRow key={app.name} app={app} cveResult={cveResults[app.name]} scanning={scanning[app.name]} patching={patching[app.name]} onScan={handleCVEScan} onPatch={handlePatch} onAI={(a,c)=>setAiTarget({app:a,cves:c})} kevSet={kevSet} availableUpdates={availUpdates}/>)}
+                {filteredApps.map(app => <AppRow key={app.name} app={app} cveResult={cveResults[app.name]} scanning={scanning[app.name]} patching={patching[app.name]} needsAdmin={patchStatus[app.name]==="needs_admin"} onScan={handleCVEScan} onPatch={handlePatch} onAI={(a,c)=>setAiTarget({app:a,cves:c})} kevSet={kevSet} availableUpdates={availUpdates}/>)}
                 {filteredApps.length===0 && <div style={{ textAlign:"center",padding:50,color:"#64748B",fontFamily:"JetBrains Mono,monospace",fontSize:12 }}>No apps match your search.</div>}
               </div>
             )}

@@ -41,6 +41,11 @@ pub struct PatchResult {
     pub success: bool,
     pub message: String,
     pub stdout: Option<String>,
+    /// The update could not complete without administrator/root access. The
+    /// frontend can offer a "Retry as admin" action that re-invokes with
+    /// `elevated: true` (Windows UAC / a Terminal auth prompt on macOS).
+    #[serde(default)]
+    pub needs_elevation: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -437,41 +442,88 @@ async fn get_system_info() -> Result<SystemInfo, String> {
 }
 
 #[tauri::command]
-async fn patch_app(app_name: String, winget_id: Option<String>) -> Result<PatchResult, String> {
+#[allow(unused_variables)]
+async fn patch_app(app_name: String, winget_id: Option<String>, elevated: Option<bool>) -> Result<PatchResult, String> {
     let raw_id = winget_id.as_deref().unwrap_or(app_name.as_str());
     validate_package_id(raw_id)?;
     if app_name.len() > 256 { return Err("App name exceeds maximum length".into()); }
+    let elevated = elevated.unwrap_or(false);
 
     #[cfg(target_os = "windows")]
     {
+        if elevated {
+            // Relaunch winget through UAC. Start-Process -Verb RunAs shows the OS
+            // elevation prompt; --disable-interactivity still suppresses winget's own
+            // prompts. Elevated stdout can't be captured across the boundary, so we
+            // judge success by the child's exit code. A declined UAC throws → 1223.
+            // raw_id already passed validate_package_id (no quotes/spaces/metachars).
+            let ps = format!(
+                "$ErrorActionPreference='Stop'; try {{ $p = Start-Process -FilePath 'winget' -ArgumentList @('upgrade','--id','{}','--accept-package-agreements','--accept-source-agreements','--silent','--disable-interactivity') -Verb RunAs -Wait -PassThru; exit $p.ExitCode }} catch {{ exit 1223 }}",
+                raw_id
+            );
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .output().map_err(|e| format!("Failed to launch elevated winget: {}", e))?;
+            let code = out.status.code().unwrap_or(-1);
+            let (success, message) = match code {
+                0    => (true,  "Update applied (administrator)".to_string()),
+                1223 => (false, "Update cancelled — administrator permission was declined".to_string()),
+                _    => (false, format!("Elevated update failed (exit code {})", code)),
+            };
+            return Ok(PatchResult { app_name, success, message, stdout: None, needs_elevation: false });
+        }
         let out = std::process::Command::new("winget")
             .args(["upgrade", "--id", raw_id,
                    "--accept-package-agreements", "--accept-source-agreements",
                    "--silent", "--disable-interactivity"])
             .output().map_err(|e| format!("Failed to run winget: {}", e))?;
         let stdout: String = String::from_utf8_lossy(&out.stdout).chars().take(4096).collect();
-        let ok = out.status.success()
-            && !stdout.contains("No applicable upgrade found")
-            && !stdout.contains("No installed package found");
-        return Ok(PatchResult { app_name, success: ok,
-            message: if ok { "Update applied successfully".into() } else { "No update found via winget".into() },
-            stdout: Some(stdout) });
+        let stderr: String = String::from_utf8_lossy(&out.stderr).chars().take(512).collect();
+        let text = format!("{}\n{}", stdout, stderr).to_lowercase();
+        let up_to_date = text.contains("no applicable upgrade found") || text.contains("no installed package found");
+        let success = out.status.success() && !up_to_date;
+        // A non-elevated silent upgrade that fails (and isn't simply up-to-date) is
+        // almost always the installer needing administrator rights.
+        let needs_elevation = !success && !up_to_date;
+        let message = if success { "Update applied successfully".into() }
+            else if up_to_date { "Already up to date".into() }
+            else { "Needs administrator access to update".into() };
+        return Ok(PatchResult { app_name, success, message, stdout: Some(stdout), needs_elevation });
     }
     #[cfg(target_os = "macos")]
     {
         let brew_id = raw_id.to_lowercase();
+        if elevated {
+            // Homebrew must run as the user (never root), and its internal sudo can't
+            // read a password without a terminal. So for admin-requiring casks we open
+            // Terminal running the upgrade, where the user can authenticate normally.
+            // brew_id is validate_package_id-clean, so it's safe inside the AppleScript.
+            let script = format!(
+                "tell application \"Terminal\"\nactivate\ndo script \"brew upgrade --cask {}\"\nend tell",
+                brew_id
+            );
+            std::process::Command::new("osascript").args(["-e", &script])
+                .output().map_err(|e| format!("Failed to open Terminal: {}", e))?;
+            return Ok(PatchResult { app_name, success: false,
+                message: "Opened Terminal to finish the update — enter your password there".into(),
+                stdout: None, needs_elevation: false });
+        }
         let out = std::process::Command::new("brew")
             .args(["upgrade", "--cask", "--no-binaries", &brew_id])
             .output().map_err(|e| format!("Failed to run brew: {}", e))?;
         let stdout: String = String::from_utf8_lossy(&out.stdout).chars().take(4096).collect();
         let stderr: String = String::from_utf8_lossy(&out.stderr).chars().take(512).collect();
-        let ok = out.status.success();
-        return Ok(PatchResult { app_name, success: ok,
-            message: if ok { "Updated via Homebrew".into() } else { format!("brew upgrade failed: {}", stderr.lines().next().unwrap_or("unknown")) },
-            stdout: Some(stdout) });
+        let success = out.status.success();
+        let low = stderr.to_lowercase();
+        let needs_elevation = !success && (low.contains("password") || low.contains("sudo")
+            || low.contains("administrator") || low.contains("permission denied") || low.contains("not permitted"));
+        let message = if success { "Updated via Homebrew".into() }
+            else if needs_elevation { "Needs administrator access to update".into() }
+            else { format!("brew upgrade failed: {}", stderr.lines().next().unwrap_or("unknown")) };
+        return Ok(PatchResult { app_name, success, message, stdout: Some(stdout), needs_elevation });
     }
     #[allow(unreachable_code)]
-    Ok(PatchResult { app_name, success: false, message: "Patching not supported on this platform".into(), stdout: None })
+    Ok(PatchResult { app_name, success: false, message: "Patching not supported on this platform".into(), stdout: None, needs_elevation: false })
 }
 
 /// Fuzzy-resolve an installed app's display name to a winget package ID.
