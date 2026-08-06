@@ -7,8 +7,7 @@ import SettingsPanel from "./components/Settings.jsx";
 import History     from "./components/History.jsx";
 import { LogoMark, LogoWordmark } from "./components/Logo.jsx";
 import { Icon, NAV_ICON } from "./components/Icons.jsx";
-import Glossary from "./components/Glossary.jsx";
-import StaySafe from "./components/StaySafe.jsx";
+import Help from "./components/Help.jsx";
 import { InfoTip } from "./components/InfoTip.jsx";
 import { loadSettings, saveSettings, saveScanResults, buildScanData, startScheduler, defaultSettings } from "./hooks/useStorage.js";
 
@@ -596,7 +595,7 @@ export default function PatchGuardPro() {
         {/* SIDEBAR */}
         <div style={{ width:54, background:"#FFFFFF", borderRight:"1px solid rgba(15,23,42,0.08)", display:"flex", flexDirection:"column", alignItems:"center", padding:"14px 0", gap:2, flexShrink:0 }}>
           <div style={{ marginBottom:16, display:"flex", alignItems:"center", justifyContent:"center" }}><LogoMark size={30} glow/></div>
-          {[{id:"dashboard",tip:"Dashboard"},{id:"apps",tip:"Apps"},{id:"cves",tip:"CVE Explorer"},{id:"history",tip:"History"},{id:"intel",tip:"Threat Intel"},{id:"learn",tip:"Learn"},{id:"safe",tip:"Stay Safe"},{id:"settings",tip:"Settings"}].map(t => (
+          {[{id:"dashboard",tip:"Dashboard"},{id:"apps",tip:"Apps"},{id:"cves",tip:"CVE Explorer"},{id:"history",tip:"History"},{id:"intel",tip:"Threat Intel"},{id:"help",tip:"Help"},{id:"settings",tip:"Settings"}].map(t => (
             <button key={t.id} type="button" onClick={()=>setTab(t.id)} aria-label={t.tip} aria-current={tab===t.id?"page":undefined} title={t.tip}
               style={{ width:36, height:36, borderRadius:8, border:"none", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", background:tab===t.id?"rgba(124,111,247,0.18)":"transparent", color:tab===t.id?"#6D28D9":"#64748B", position:"relative", transition:"all 0.15s", padding:0 }}
               onMouseEnter={e=>{if(tab!==t.id)e.currentTarget.style.background="rgba(15,23,42,0.06)";e.currentTarget.querySelector(".tip").style.opacity="1"}}
@@ -620,13 +619,13 @@ export default function PatchGuardPro() {
               <LogoWordmark size={15}/>
               <div style={{ width:1, height:26, background:"rgba(15,23,42,0.12)" }}/>
               <div>
-                <div style={{ fontSize:13, fontWeight:600, color:"#0F172A" }}>{{dashboard:"Dashboard",apps:"Applications",cves:"CVE Explorer",history:"Scan History",intel:"Threat Intel",learn:"Learn",safe:"Stay Safe",settings:"Settings"}[tab]}</div>
+                <div style={{ fontSize:13, fontWeight:600, color:"#0F172A" }}>{{dashboard:"Dashboard",apps:"Applications",cves:"CVE Explorer",history:"Scan History",intel:"Threat Intel",help:"Help",settings:"Settings"}[tab]}</div>
                 <div style={{ fontSize:11, color:"#64748B", fontFamily:"JetBrains Mono,monospace" }}>{sysInfo?`${sysInfo.hostname} · ${sysInfo.os}`:"MY-PC · windows"} · {installedApps.length} apps</div>
               </div>
             </div>
             {critC>0 && <div style={{ display:"flex", alignItems:"center", gap:5, padding:"3px 9px", borderRadius:20, background:"rgba(220,38,38,0.12)", border:"1px solid rgba(220,38,38,0.28)", fontSize:10, fontWeight:500, fontFamily:"JetBrains Mono,monospace", color:"#DC2626", marginLeft:8 }}><span style={{ width:5, height:5, borderRadius:"50%", background:"currentColor", display:"inline-block" }}/>{critC} critical</div>}
             <div style={{ marginLeft:"auto", display:"flex", gap:8, alignItems:"center" }}>
-              <div style={{ display:"flex", alignItems:"center", gap:5, padding:"3px 9px", borderRadius:20, background:"rgba(22,163,74,0.1)", border:"1px solid rgba(22,163,74,0.2)", fontSize:10, fontFamily:"JetBrains Mono,monospace", color:"#16A34A" }}><span style={{ width:5, height:5, borderRadius:"50%", background:"currentColor", display:"inline-block" }}/>{kevLoading?"Loading…":`KEV ${kevSet.size.toLocaleString()}`}<InfoTip term="KEV" size={12} onLearnMore={()=>setTab("learn")}/></div>
+              <div style={{ display:"flex", alignItems:"center", gap:5, padding:"3px 9px", borderRadius:20, background:"rgba(22,163,74,0.1)", border:"1px solid rgba(22,163,74,0.2)", fontSize:10, fontFamily:"JetBrains Mono,monospace", color:"#16A34A" }}><span style={{ width:5, height:5, borderRadius:"50%", background:"currentColor", display:"inline-block" }}/>{kevLoading?"Loading…":`KEV ${kevSet.size.toLocaleString()}`}<InfoTip term="KEV" size={12} onLearnMore={()=>setTab("help")}/></div>
               <button onClick={handleScanAll} disabled={!!scanAllProg} style={{ padding:"5px 12px", borderRadius:6, border:"1px solid rgba(15,23,42,0.2)", background:"transparent", color:"#475569", fontFamily:"'Nunito Sans',system-ui,sans-serif", fontSize:11, fontWeight:500, cursor:"pointer", opacity:scanAllProg?0.5:1 }}>⟳ Scan All</button>
               <button onClick={handlePatchAll} disabled={patchableCount===0 || patchAll?.running} title={patchableCount===0?"Scan apps first to find patchable updates":`Patch ${patchableCount} app${patchableCount===1?"":"s"}`} style={{ display:"flex", alignItems:"center", gap:6, padding:"5px 12px", borderRadius:6, border:"none", background:patchableCount===0?"rgba(15,23,42,0.05)":"linear-gradient(135deg,#8b7dff,#6d5ef0)", boxShadow:patchableCount===0?"none":"0 4px 14px rgba(109,94,240,0.35)", color:patchableCount===0?"#94A3B8":"white", fontFamily:"'Nunito Sans',system-ui,sans-serif", fontSize:11, fontWeight:600, cursor:patchableCount===0?"not-allowed":"pointer" }}><Icon name="download" size={13}/>Patch All{patchableCount>0?` · ${patchableCount}`:""}</button>
             </div>
@@ -640,7 +639,7 @@ export default function PatchGuardPro() {
               <div style={{ animation:"pg-fadein 0.25s ease" }}>
                 <div style={{ display:"grid", gridTemplateColumns:"240px 1fr", gap:12, marginBottom:12 }}>
                   <div style={{ background:"#FFFFFF", border:`1px solid ${riskScore>40?riskColor+"2a":"rgba(15,23,42,0.1)"}`, borderRadius:10, padding:"18px 20px", display:"flex", flexDirection:"column", alignItems:"center", gap:8 }}>
-                    <div style={{ fontSize:9, fontFamily:"JetBrains Mono,monospace", color:"#64748B", letterSpacing:2, textTransform:"uppercase", alignSelf:"flex-start", display:"flex", alignItems:"center", gap:5 }}>System Risk<InfoTip term="RISK" onLearnMore={()=>setTab("learn")}/></div>
+                    <div style={{ fontSize:9, fontFamily:"JetBrains Mono,monospace", color:"#64748B", letterSpacing:2, textTransform:"uppercase", alignSelf:"flex-start", display:"flex", alignItems:"center", gap:5 }}>System Risk<InfoTip term="RISK" onLearnMore={()=>setTab("help")}/></div>
                     <svg width={106} height={106} viewBox="0 0 106 106" role="img" aria-label={`Risk score ${riskScore} out of 100`}>
                       <circle cx={53} cy={53} r={r} fill="none" stroke="rgba(15,23,42,0.06)" strokeWidth={8}/>
                       <circle cx={53} cy={53} r={r} fill="none" stroke={riskColor} strokeWidth={8}
@@ -652,7 +651,7 @@ export default function PatchGuardPro() {
                       <text x={53} y={75} textAnchor="middle" fill="rgba(15,23,42,0.28)" fontSize={7} fontFamily="JetBrains Mono,monospace">{scanned}/{installedApps.length} scanned</text>
                     </svg>
                     <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:6, width:"100%" }}>
-                      {[{l:"Total CVEs",v:allCVEs.length,c:"#6D28D9",tip:"CVE"},{l:"KEV",v:kevExp,c:kevExp?"#DC2626":"#16A34A",tip:"KEV"}].map(s=><div key={s.l} style={{ background:"#F1F4F9",borderRadius:7,padding:"7px 9px" }}><div style={{ fontSize:8,fontFamily:"JetBrains Mono,monospace",color:"#64748B",letterSpacing:1,textTransform:"uppercase",display:"flex",alignItems:"center",gap:4 }}>{s.l}{s.tip&&<InfoTip term={s.tip} size={11} onLearnMore={()=>setTab("learn")}/>}</div><div style={{ fontSize:19,fontWeight:600,fontFamily:"JetBrains Mono,monospace",color:s.c }}>{s.v}</div></div>)}
+                      {[{l:"Total CVEs",v:allCVEs.length,c:"#6D28D9",tip:"CVE"},{l:"KEV",v:kevExp,c:kevExp?"#DC2626":"#16A34A",tip:"KEV"}].map(s=><div key={s.l} style={{ background:"#F1F4F9",borderRadius:7,padding:"7px 9px" }}><div style={{ fontSize:8,fontFamily:"JetBrains Mono,monospace",color:"#64748B",letterSpacing:1,textTransform:"uppercase",display:"flex",alignItems:"center",gap:4 }}>{s.l}{s.tip&&<InfoTip term={s.tip} size={11} onLearnMore={()=>setTab("help")}/>}</div><div style={{ fontSize:19,fontWeight:600,fontFamily:"JetBrains Mono,monospace",color:s.c }}>{s.v}</div></div>)}
                     </div>
                   </div>
                   <div style={{ display:"grid", gridTemplateColumns:"repeat(4,1fr)", gridTemplateRows:"1fr 1fr", gap:8 }}>
@@ -782,7 +781,7 @@ export default function PatchGuardPro() {
                     <div style={{ fontSize:9,fontFamily:"JetBrains Mono,monospace",color:"#64748B",letterSpacing:1.5,textTransform:"uppercase",marginBottom:8 }}>{cveFilterActive?"Filtered Results — By Score":"All CVEs — By Score"}</div>
                     <div style={{ background:"#FFFFFF",border:"1px solid rgba(15,23,42,0.1)",borderRadius:9,overflow:"hidden" }}>
                       <div style={{ display:"grid",gridTemplateColumns:"130px 62px 130px 1fr 36px",gap:8,padding:"8px 12px",background:"rgba(15,23,42,0.025)",borderBottom:"1px solid rgba(15,23,42,0.06)" }}>
-                        {["ID","Severity","App","Description","CVSS"].map(h=><span key={h} style={{ fontSize:9,fontFamily:"JetBrains Mono,monospace",color:"#64748B",fontWeight:500,letterSpacing:0.5,textTransform:"uppercase",display:"inline-flex",alignItems:"center",gap:4 }}>{h}{h==="ID"&&<InfoTip term="CVE" size={11} onLearnMore={()=>setTab("learn")}/>}{h==="CVSS"&&<InfoTip term="CVSS" size={11} onLearnMore={()=>setTab("learn")}/>}</span>)}
+                        {["ID","Severity","App","Description","CVSS"].map(h=><span key={h} style={{ fontSize:9,fontFamily:"JetBrains Mono,monospace",color:"#64748B",fontWeight:500,letterSpacing:0.5,textTransform:"uppercase",display:"inline-flex",alignItems:"center",gap:4 }}>{h}{h==="ID"&&<InfoTip term="CVE" size={11} onLearnMore={()=>setTab("help")}/>}{h==="CVSS"&&<InfoTip term="CVSS" size={11} onLearnMore={()=>setTab("help")}/>}</span>)}
                       </div>
                       {cveFiltered.length===0 ? <div style={{ padding:"26px 12px",textAlign:"center",color:"#64748B",fontFamily:"JetBrains Mono,monospace",fontSize:11 }}>No CVEs match this filter.</div> :
                        [...cveFiltered].sort((a,b)=>b.score-a.score).map((row,i)=>(
@@ -806,11 +805,8 @@ export default function PatchGuardPro() {
             {/* ── HISTORY ── */}
             {tab==="history" && <History notify={toast}/>}
 
-            {/* ── LEARN ── */}
-            {tab==="learn" && <Glossary/>}
-
-            {/* ── STAY SAFE ── */}
-            {tab==="safe" && <StaySafe/>}
+            {/* ── HELP (Glossary + Stay Safe) ── */}
+            {tab==="help" && <Help/>}
 
             {/* ── INTEL ── */}
             {tab==="intel" && (

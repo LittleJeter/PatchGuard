@@ -54,7 +54,7 @@ const P = {
 };
 
 // Nav-tab id → icon name.
-export const NAV_ICON = { dashboard: "dashboard", apps: "apps", cves: "alert", history: "clock", intel: "globe", learn: "book", safe: "shieldalert", settings: "gear" };
+export const NAV_ICON = { dashboard: "dashboard", apps: "apps", cves: "alert", history: "clock", intel: "globe", help: "help", settings: "gear" };
 
 export function Icon({ name, size = 20, strokeWidth = 1.8, style }) {
   return (
