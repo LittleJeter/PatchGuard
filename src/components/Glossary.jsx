@@ -56,6 +56,18 @@ const SECTIONS = [
     ],
   },
   {
+    title: "Admin & permissions",
+    icon: "shieldalert",
+    terms: [
+      { term:"Administrator access", abbr:"a.k.a. admin rights", def:"Permission to change things that affect the whole computer, not just your own account. Updating an app everyone on the PC shares needs it. Windows and macOS gate this on purpose, so no app can make big changes without your OK." },
+      { term:"UAC prompt", abbr:"Windows · User Account Control", def:"The Windows box that dims the screen and asks “Do you want to allow this app to make changes?” It's Windows checking with you before an installer runs. When you just clicked Patch, choosing Yes is expected and safe." },
+      { term:"Password prompt", abbr:"macOS · the admin dialog", def:"On a Mac, the same idea: a box asking for your login password before an update touches a protected area. It's your Mac confirming that you approve." },
+      { term:"“Needs admin”", abbr:"the amber shield badge", def:"PatchGuard's way of saying an update couldn't finish on its own because it changes a system-wide app and needs your permission. Nothing broke — it's just waiting for your go-ahead." },
+      { term:"Retry as admin  ↗", abbr:"the amber button", def:"Runs the same update again, this time asking Windows (a UAC prompt) or your Mac (your password) to approve it. On Windows you'll see one prompt; on Mac, PatchGuard opens Terminal so you can type your password there." },
+    ],
+    note: "A prompt you started yourself — right after clicking Patch or Retry as admin — is normal and safe to approve. A prompt that pops up on its own, or one a phone caller or website tells you to approve, is not: see the Stay Safe tab.",
+  },
+  {
     title: "Getting help",
     icon: "sparkle",
     terms: [
@@ -107,6 +119,13 @@ export default function Glossary() {
             ) : (
               <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8 }}>
                 {sec.terms.map(t => <TermCard key={t.term} {...t}/>)}
+              </div>
+            )}
+
+            {sec.note && (
+              <div style={{ display:"flex", gap:10, marginTop:8, padding:"11px 14px", background:"rgba(202,138,4,0.08)", border:"1px solid rgba(202,138,4,0.28)", borderRadius:10 }}>
+                <span style={{ color:"#CA8A04", flexShrink:0, marginTop:1 }}><Icon name="shieldalert" size={16}/></span>
+                <p style={{ fontSize:12.5, color:"#475569", lineHeight:1.55, margin:0 }}>{sec.note}</p>
               </div>
             )}
           </div>
