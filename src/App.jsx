@@ -12,11 +12,14 @@ import { InfoTip } from "./components/InfoTip.jsx";
 import { loadSettings, saveSettings, saveScanResults, buildScanData, startScheduler, defaultSettings } from "./hooks/useStorage.js";
 
 // ─── TAURI BRIDGE ────────────────────────────────────────────────────────────
+// Browser-only: remember which apps were "patched" so the mock scanner reports a
+// bumped version — lets the post-patch re-scan flow be demoed without a real winget.
+const _mockPatched = {};
 const invoke = window.__TAURI__?.core?.invoke || window.__TAURI__?.tauri?.invoke
   || (async (cmd, args) => {
     if (cmd === "get_system_info")      return { os:"windows", os_version:"Windows 11", arch:"x86_64", hostname:"MY-PC", username:"User", winget_available:true, brew_available:false };
-    if (cmd === "scan_installed_apps")  { await new Promise(r => setTimeout(r, 600)); return { platform:"windows", total:MOCK_APPS.length, scan_time_ms:284, apps:MOCK_APPS }; }
-    if (cmd === "patch_app")            { const nm=args?.appName||"App"; const perMachine=/7-?zip|notepad|\bgit\b|python|winrar/i.test(nm); if (!args?.elevated && perMachine) return { app_name:nm, success:false, needs_elevation:true, message:"Needs administrator access to update", stdout:"" }; return { app_name:nm, success:true, needs_elevation:false, message:args?.elevated?"Update applied (administrator, mock)":"Update applied (mock)", stdout:"Successfully installed" }; }
+    if (cmd === "scan_installed_apps")  { await new Promise(r => setTimeout(r, 600)); return { platform:"windows", total:MOCK_APPS.length, scan_time_ms:284, apps:MOCK_APPS.map(a => _mockPatched[a.name] ? { ...a, version:_mockPatched[a.name] } : a) }; }
+    if (cmd === "patch_app")            { const nm=args?.appName||"App"; const perMachine=/7-?zip|notepad|\bgit\b|python|winrar/i.test(nm); if (!args?.elevated && perMachine) return { app_name:nm, success:false, needs_elevation:true, message:"Needs administrator access to update", stdout:"" }; _mockPatched[nm]="9999.0.0"; return { app_name:nm, success:true, needs_elevation:false, message:args?.elevated?"Update applied (administrator, mock)":"Update applied (mock)", stdout:"Successfully installed" }; }
     if (cmd === "get_available_updates") return ["Google.Chrome","Mozilla.Firefox","Zoom.Zoom"];
     if (["save_scan_results","save_settings","start_scheduler","clear_all_data"].includes(cmd)) return null;
     if (["load_scan_results","load_settings"].includes(cmd)) return null;
@@ -526,7 +529,7 @@ export default function PatchGuardPro() {
     setLoadingApps(false);
   }, []);
 
-  const handleCVEScan = useCallback(async (app) => {
+  const handleCVEScan = useCallback(async (app, quiet=false) => {
     setScanning(s => ({ ...s, [app.name]:true }));
     const res = await fetchCVEs(app.name, app.version);
     setScanning(s => ({ ...s, [app.name]:false }));
@@ -540,10 +543,12 @@ export default function PatchGuardPro() {
     }
     const { cves, filtered } = res;
     setCveResults(r => ({ ...r, [app.name]:{ cves, filtered, scannedAt:new Date().toISOString() } }));
-    const kev = cves.filter(c=>kevSet.has(c.id)).length, crit = cves.filter(c=>c.severity==="CRITICAL").length;
-    if (kev)  toast(`⚠ ${app.name}: ${kev} actively-exploited CVE${kev>1?"s":""}`, "#DC2626");
-    else if (crit) toast(`! ${app.name}: ${crit} critical CVE${crit>1?"s":""}`, "#EA580C");
-    else if (!cves.length && !res.cached) toast(filtered>0 ? `✓ ${app.name} — ${filtered} CVE${filtered>1?"s":""} don't affect v${app.version}` : `✓ ${app.name} — no CVEs found`);
+    if (!quiet) {
+      const kev = cves.filter(c=>kevSet.has(c.id)).length, crit = cves.filter(c=>c.severity==="CRITICAL").length;
+      if (kev)  toast(`⚠ ${app.name}: ${kev} actively-exploited CVE${kev>1?"s":""}`, "#DC2626");
+      else if (crit) toast(`! ${app.name}: ${crit} critical CVE${crit>1?"s":""}`, "#EA580C");
+      else if (!cves.length && !res.cached) toast(filtered>0 ? `✓ ${app.name} — ${filtered} CVE${filtered>1?"s":""} don't affect v${app.version}` : `✓ ${app.name} — no CVEs found`);
+    }
     return res;
   }, [kevSet, toast]);
 
@@ -563,22 +568,39 @@ export default function PatchGuardPro() {
       : `✓ Scan complete — ${installedApps.length} apps checked`, throttled>0?"#CA8A04":"#16A34A");
   }, [installedApps, cveResults, handleCVEScan, toast]);
 
+  // After a successful update: re-read the installed version (it changed on disk)
+  // and re-check the app's CVEs, so a fixed app stops showing as vulnerable.
+  const refreshAfterPatch = useCallback(async (names) => {
+    if (!names.length) return;
+    // Drop the stale pre-patch results so nothing lingers as vulnerable mid-recheck.
+    setCveResults(r => { const n={...r}; names.forEach(nm => delete n[nm]); return n; });
+    let apps = installedApps;
+    try { const res = await invoke("scan_installed_apps"); if (res?.apps?.length) { apps = res.apps; setInstalledApps(res.apps); } } catch {}
+    for (const nm of names) {
+      const fresh = apps.find(a => a.name === nm);
+      if (fresh) await handleCVEScan(fresh, true); // quiet — the row updates visually
+    }
+    toast(`↻ Re-checked ${names.length} app${names.length>1?"s":""} after updating`, "#16A34A");
+  }, [installedApps, handleCVEScan, toast]);
+
   const handlePatch = useCallback(async (app, elevated=false) => {
     setPatching(p => ({ ...p, [app.name]:true }));
+    let patched = false;
     try {
       const r = await invoke("patch_app", { appName:app.name, wingetId:app.winget_id, elevated });
-      if (r.success) { toast(`✓ ${app.name} updated`, "#16A34A"); setPatchStatus(s => { const n={...s}; delete n[app.name]; return n; }); }
+      if (r.success) { patched = true; toast(`✓ ${app.name} updated`, "#16A34A"); setPatchStatus(s => { const n={...s}; delete n[app.name]; return n; }); }
       else if (r.needs_elevation) { setPatchStatus(s => ({ ...s, [app.name]:"needs_admin" })); toast(`${app.name} needs administrator access`, "#CA8A04"); }
       else { setPatchStatus(s => { const n={...s}; delete n[app.name]; return n; }); toast(`${app.name}: ${r.message}`, "#CA8A04"); }
     } catch(e) { toast(`✗ Patch failed: ${e}`, "#DC2626"); }
     setPatching(p => ({ ...p, [app.name]:false }));
-  }, [toast]);
+    if (patched) await refreshAfterPatch([app.name]);
+  }, [toast, refreshAfterPatch]);
 
   // Run a list of {name,winget_id} through patch_app sequentially, updating the modal.
   // `elevated` is passed through so a follow-up "Retry as admin" pass can re-run only the
   // apps that came back needing elevation.
   const runPatchQueue = useCallback(async (targets, elevated) => {
-    let ok=0, needsAdmin=0, fail=0;
+    let ok=0, needsAdmin=0, fail=0; const done=[];
     for (const t of targets) {
       setPatchAll(p => p && ({ ...p, items:p.items.map(it => it.name===t.name ? { ...it, status:"patching" } : it) }));
       setPatching(pp => ({ ...pp, [t.name]:true }));
@@ -588,12 +610,12 @@ export default function PatchGuardPro() {
         message = r?.message || "";
         status = r?.success ? "done" : r?.needs_elevation ? "needs_admin" : "failed";
       } catch(e) { message = String(e); }
-      status==="done" ? ok++ : status==="needs_admin" ? needsAdmin++ : fail++;
+      status==="done" ? (ok++, done.push(t.name)) : status==="needs_admin" ? needsAdmin++ : fail++;
       setPatchStatus(s => { const n={...s}; if (status==="needs_admin") n[t.name]="needs_admin"; else delete n[t.name]; return n; });
       setPatchAll(p => p && ({ ...p, items:p.items.map(it => it.name===t.name ? { ...it, status, message } : it) }));
       setPatching(pp => ({ ...pp, [t.name]:false }));
     }
-    return { ok, needsAdmin, fail };
+    return { ok, needsAdmin, fail, done };
   }, []);
 
   // Queue every patchable, vulnerable app and run them with a progress modal.
@@ -602,10 +624,11 @@ export default function PatchGuardPro() {
     if (!candidates.length) { toast("No patchable vulnerable apps to update", "#CA8A04"); return; }
     const items = candidates.map(a => ({ name:a.name, version:a.version, winget_id:a.winget_id, status:"pending", message:"" }));
     setPatchAll({ items, running:true, summary:null });
-    const { ok, needsAdmin, fail } = await runPatchQueue(items, false);
+    const { ok, needsAdmin, fail, done } = await runPatchQueue(items, false);
     setPatchAll(p => p && ({ ...p, running:false, summary:{ ok, needsAdmin, fail, total:items.length } }));
     toast(`Patch All — ${ok} updated${needsAdmin?`, ${needsAdmin} need admin`:""}${fail?`, ${fail} failed`:""}`, (needsAdmin||fail)?"#CA8A04":"#16A34A");
-  }, [installedApps, cveResults, toast, runPatchQueue]);
+    if (done.length) await refreshAfterPatch(done);
+  }, [installedApps, cveResults, toast, runPatchQueue, refreshAfterPatch]);
 
   // "Retry as admin" — re-run only the apps that came back needing elevation.
   const handleRetryElevated = useCallback(async () => {
@@ -613,14 +636,15 @@ export default function PatchGuardPro() {
       .map(it => ({ name:it.name, winget_id:it.winget_id }));
     if (!targets.length) return;
     setPatchAll(p => p && ({ ...p, running:true, summary:null }));
-    const { ok, needsAdmin, fail } = await runPatchQueue(targets, true);
+    const { ok, needsAdmin, fail, done } = await runPatchQueue(targets, true);
     setPatchAll(p => {
       if (!p) return p;
-      const done = p.items.filter(it => it.status==="done").length;
-      return { ...p, running:false, summary:{ ok:done, needsAdmin, fail, total:p.items.length } };
+      const doneCount = p.items.filter(it => it.status==="done").length;
+      return { ...p, running:false, summary:{ ok:doneCount, needsAdmin, fail, total:p.items.length } };
     });
     toast(ok>0 ? `✓ ${ok} updated as administrator` : "Elevated update didn't complete", ok>0?"#16A34A":"#CA8A04");
-  }, [patchAll, toast, runPatchQueue]);
+    if (done.length) await refreshAfterPatch(done);
+  }, [patchAll, toast, runPatchQueue, refreshAfterPatch]);
 
   const handleOnboardingComplete = useCallback(async (cfg) => {
     const merged = { ...defaultSettings(), ...cfg, onboarding_complete:true };
