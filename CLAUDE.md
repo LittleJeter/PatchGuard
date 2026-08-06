@@ -22,7 +22,9 @@ Consumer vulnerability scanner. Tauri 2 + React 19.
 - Stdout from winget/brew is capped at 4096 chars
 - `--disable-interactivity` on all winget calls
 
-## Design
-- Colors: `--crit:#ff8f8f`, `--high:#ffb866`, `--med:#ffe080`, `--low:#7dd8f5`, `--safe:#7fffc4`
-- Fonts: Inter (UI) + JetBrains Mono (data/code)
-- Background: `#0e0e18` / surface: `#14141f`
+## Design (light & consumer-friendly)
+- Severity: `--crit:#DC2626`, `--high:#EA580C`, `--med:#CA8A04`, `--low:#0284C7`, `--safe:#16A34A`
+- Accent (brand): `#7c6ff7` violet — buttons use gradient `#8b7dff→#6d5ef0`; accent text `#6D28D9`
+- Text: `#0F172A` primary · `#475569` muted · `#64748B` hint/labels
+- Fonts: Nunito Sans (UI, rounded/friendly) + JetBrains Mono (CVE IDs/versions)
+- Background: `#F5F7FB` / surface (cards): `#FFFFFF` / borders: `rgba(15,23,42,0.1)`

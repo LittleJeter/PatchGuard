@@ -42,9 +42,9 @@ export function LogoWordmark({ size = 18, glow = false }) {
   return (
     <span style={{ display: "inline-flex", alignItems: "center", gap: size * 0.5 }}>
       <LogoMark size={size * 1.5} glow={glow} />
-      <span style={{ display: "inline-flex", alignItems: "baseline", gap: 6, fontFamily: "Inter,system-ui,sans-serif", fontWeight: 600, fontSize: size, letterSpacing: "-0.4px", color: "#f0f0fa" }}>
+      <span style={{ display: "inline-flex", alignItems: "baseline", gap: 6, fontFamily: "'Nunito Sans',system-ui,sans-serif", fontWeight: 600, fontSize: size, letterSpacing: "-0.4px", color: "#0F172A" }}>
         PatchGuard
-        <span style={{ fontFamily: "JetBrains Mono,monospace", fontSize: size * 0.5, fontWeight: 700, letterSpacing: "1.5px", color: "#c0b8ff", background: "rgba(124,111,247,0.15)", border: "1px solid rgba(124,111,247,0.3)", borderRadius: 4, padding: "1px 5px", alignSelf: "center" }}>PRO</span>
+        <span style={{ fontFamily: "JetBrains Mono,monospace", fontSize: size * 0.5, fontWeight: 700, letterSpacing: "1.5px", color: "#6D28D9", background: "rgba(124,111,247,0.15)", border: "1px solid rgba(124,111,247,0.3)", borderRadius: 4, padding: "1px 5px", alignSelf: "center" }}>PRO</span>
       </span>
     </span>
   );
