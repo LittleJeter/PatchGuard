@@ -46,10 +46,12 @@ const P = {
       <line x1="6" y1="11" x2="6" y2="21" /><line x1="10" y1="11" x2="10" y2="21" /><line x1="14" y1="11" x2="14" y2="21" /><line x1="18" y1="11" x2="18" y2="21" />
     </>
   ),
+  book: (<><path d="M2 3.5h6a4 4 0 0 1 4 4v13a3 3 0 0 0-3-3H2z" /><path d="M22 3.5h-6a4 4 0 0 0-4 4v13a3 3 0 0 1 3-3h7z" /></>),
+  help: (<><circle cx="12" cy="12" r="9" /><path d="M9.2 9.2a2.8 2.8 0 0 1 5.4 1c0 1.9-2.8 2.5-2.8 2.5" /><circle cx="12" cy="17" r="0.6" fill="currentColor" stroke="none" /></>),
 };
 
 // Nav-tab id → icon name.
-export const NAV_ICON = { dashboard: "dashboard", apps: "apps", cves: "alert", history: "clock", intel: "globe", settings: "gear" };
+export const NAV_ICON = { dashboard: "dashboard", apps: "apps", cves: "alert", history: "clock", intel: "globe", learn: "book", settings: "gear" };
 
 export function Icon({ name, size = 20, strokeWidth = 1.8, style }) {
   return (

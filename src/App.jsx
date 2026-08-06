@@ -7,6 +7,7 @@ import SettingsPanel from "./components/Settings.jsx";
 import History     from "./components/History.jsx";
 import { LogoMark, LogoWordmark } from "./components/Logo.jsx";
 import { Icon, NAV_ICON } from "./components/Icons.jsx";
+import Glossary from "./components/Glossary.jsx";
 import { loadSettings, saveSettings, saveScanResults, buildScanData, startScheduler, defaultSettings } from "./hooks/useStorage.js";
 
 // ─── TAURI BRIDGE ────────────────────────────────────────────────────────────
@@ -593,7 +594,7 @@ export default function PatchGuardPro() {
         {/* SIDEBAR */}
         <div style={{ width:54, background:"#FFFFFF", borderRight:"1px solid rgba(15,23,42,0.08)", display:"flex", flexDirection:"column", alignItems:"center", padding:"14px 0", gap:2, flexShrink:0 }}>
           <div style={{ marginBottom:16, display:"flex", alignItems:"center", justifyContent:"center" }}><LogoMark size={30} glow/></div>
-          {[{id:"dashboard",tip:"Dashboard"},{id:"apps",tip:"Apps"},{id:"cves",tip:"CVE Explorer"},{id:"history",tip:"History"},{id:"intel",tip:"Threat Intel"},{id:"settings",tip:"Settings"}].map(t => (
+          {[{id:"dashboard",tip:"Dashboard"},{id:"apps",tip:"Apps"},{id:"cves",tip:"CVE Explorer"},{id:"history",tip:"History"},{id:"intel",tip:"Threat Intel"},{id:"learn",tip:"Learn"},{id:"settings",tip:"Settings"}].map(t => (
             <button key={t.id} type="button" onClick={()=>setTab(t.id)} aria-label={t.tip} aria-current={tab===t.id?"page":undefined} title={t.tip}
               style={{ width:36, height:36, borderRadius:8, border:"none", display:"flex", alignItems:"center", justifyContent:"center", cursor:"pointer", background:tab===t.id?"rgba(124,111,247,0.18)":"transparent", color:tab===t.id?"#6D28D9":"#64748B", position:"relative", transition:"all 0.15s", padding:0 }}
               onMouseEnter={e=>{if(tab!==t.id)e.currentTarget.style.background="rgba(15,23,42,0.06)";e.currentTarget.querySelector(".tip").style.opacity="1"}}
@@ -617,7 +618,7 @@ export default function PatchGuardPro() {
               <LogoWordmark size={15}/>
               <div style={{ width:1, height:26, background:"rgba(15,23,42,0.12)" }}/>
               <div>
-                <div style={{ fontSize:13, fontWeight:600, color:"#0F172A" }}>{{dashboard:"Dashboard",apps:"Applications",cves:"CVE Explorer",history:"Scan History",intel:"Threat Intel",settings:"Settings"}[tab]}</div>
+                <div style={{ fontSize:13, fontWeight:600, color:"#0F172A" }}>{{dashboard:"Dashboard",apps:"Applications",cves:"CVE Explorer",history:"Scan History",intel:"Threat Intel",learn:"Learn",settings:"Settings"}[tab]}</div>
                 <div style={{ fontSize:11, color:"#64748B", fontFamily:"JetBrains Mono,monospace" }}>{sysInfo?`${sysInfo.hostname} · ${sysInfo.os}`:"MY-PC · windows"} · {installedApps.length} apps</div>
               </div>
             </div>
@@ -802,6 +803,9 @@ export default function PatchGuardPro() {
 
             {/* ── HISTORY ── */}
             {tab==="history" && <History notify={toast}/>}
+
+            {/* ── LEARN ── */}
+            {tab==="learn" && <Glossary/>}
 
             {/* ── INTEL ── */}
             {tab==="intel" && (
