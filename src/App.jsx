@@ -9,6 +9,7 @@ import { LogoMark, LogoWordmark } from "./components/Logo.jsx";
 import { Icon, NAV_ICON } from "./components/Icons.jsx";
 import Help from "./components/Help.jsx";
 import { InfoTip } from "./components/InfoTip.jsx";
+import { versionStatus, appCpeGroups } from "./lib/cveMatch.js";
 import { loadSettings, saveSettings, saveScanResults, buildScanData, startScheduler, defaultSettings } from "./hooks/useStorage.js";
 
 // ─── TAURI BRIDGE ────────────────────────────────────────────────────────────
@@ -78,126 +79,6 @@ async function getAIAnalysis(appName, version, cves, kevIds) {
   } catch(e) { console.warn("AI failed:", e.message); return null; }
 }
 
-// ─── VERSION-AWARE MATCHING ──────────────────────────────────────────────────
-// Compare dotted version strings numerically ("23.006.20320" -> [23,6,20320]).
-function cmpVer(a, b) {
-  const pa = String(a).split(/[.\-+~_]/), pb = String(b).split(/[.\-+~_]/);
-  for (let i=0; i<Math.max(pa.length, pb.length); i++) {
-    const x=pa[i]??"0", y=pb[i]??"0";
-    const nx=/^\d+$/.test(x), ny=/^\d+$/.test(y);
-    if (nx && ny) { const d=parseInt(x,10)-parseInt(y,10); if (d) return d<0?-1:1; }
-    else if (x!==y) return x<y?-1:1;
-  }
-  return 0;
-}
-// Does installed version `v` fall inside the range bounds on a cpeMatch entry?
-function inRange(v, m) {
-  if (m.versionStartIncluding && cmpVer(v, m.versionStartIncluding) <  0) return false;
-  if (m.versionStartExcluding && cmpVer(v, m.versionStartExcluding) <= 0) return false;
-  if (m.versionEndIncluding   && cmpVer(v, m.versionEndIncluding)   >  0) return false;
-  if (m.versionEndExcluding   && cmpVer(v, m.versionEndExcluding)   >= 0) return false;
-  return true;
-}
-// Flatten every cpeMatch across a CVE's configurations.
-function cpeMatches(cve) {
-  const out=[]; const walk=n=>{ if(!n) return; (n.cpeMatch||[]).forEach(m=>out.push(m)); (n.children||[]).forEach(walk); };
-  (cve.configurations||[]).forEach(cfg => (cfg.nodes||[]).forEach(walk));
-  return out;
-}
-// Maps an installed app to the CPE vendor/product tokens that identify it.
-// `app`: tokens that must all appear in the DisplayName. `cpe`: token groups —
-// a CVE's cpeMatch belongs to this app if any group's tokens all appear in that
-// match's vendor+product. Lets us discard cross-product keyword-search noise
-// (e.g. an Adobe CVE that merely name-drops "Chrome").
-const CPE_MAP = [
-  { app:["google","chrome"],         cpe:[["chrome"]] },
-  { app:["chrome"],                  cpe:[["chrome"]] },
-  { app:["firefox"],                 cpe:[["firefox"]] },
-  { app:["thunderbird"],             cpe:[["thunderbird"]] },
-  { app:["edge"],                    cpe:[["edge"]] },
-  { app:["acrobat"],                 cpe:[["acrobat"]] },
-  { app:["zoom"],                    cpe:[["zoom"]] },
-  { app:["vlc"],                     cpe:[["vlc"]] },
-  { app:["7","zip"],                 cpe:[["7","zip"]] },
-  { app:["7zip"],                    cpe:[["7","zip"]] },
-  { app:["notepad"],                 cpe:[["notepad"]] },
-  { app:["git"],                     cpe:[["git"]] },
-  { app:["python"],                  cpe:[["python"]] },
-  { app:["node","js"],               cpe:[["node"]] },
-  { app:["nodejs"],                  cpe:[["node"]] },
-  { app:["visual","studio","code"],  cpe:[["visual","studio","code"]] },
-  { app:["powertoys"],               cpe:[["powertoys"]] },
-  { app:["powershell"],              cpe:[["powershell"]] },
-  { app:["discord"],                 cpe:[["discord"]] },
-  { app:["slack"],                   cpe:[["slack"]] },
-  { app:["spotify"],                 cpe:[["spotify"]] },
-  { app:["steam"],                   cpe:[["steam"]] },
-  { app:["obs"],                     cpe:[["obs"]] },
-  { app:["audacity"],                cpe:[["audacity"]] },
-  { app:["handbrake"],               cpe:[["handbrake"]] },
-  { app:["telegram"],                cpe:[["telegram"]] },
-  { app:["signal"],                  cpe:[["signal"]] },
-  { app:["teamviewer"],              cpe:[["teamviewer"]] },
-  { app:["anydesk"],                 cpe:[["anydesk"]] },
-  { app:["qbittorrent"],             cpe:[["qbittorrent"]] },
-  { app:["filezilla"],               cpe:[["filezilla"]] },
-  { app:["wireshark"],               cpe:[["wireshark"]] },
-  { app:["blender"],                 cpe:[["blender"]] },
-  { app:["gimp"],                    cpe:[["gimp"]] },
-  { app:["inkscape"],                cpe:[["inkscape"]] },
-  { app:["libreoffice"],             cpe:[["libreoffice"]] },
-  { app:["putty"],                   cpe:[["putty"]] },
-  { app:["winscp"],                  cpe:[["winscp"]] },
-  { app:["bitwarden"],               cpe:[["bitwarden"]] },
-  { app:["keepass"],                 cpe:[["keepass"]] },
-  { app:["winrar"],                  cpe:[["winrar"]] },
-  { app:["dropbox"],                 cpe:[["dropbox"]] },
-  { app:["obsidian"],                cpe:[["obsidian"]] },
-];
-// Split a name/CPE field into lowercase alphanumeric tokens.
-function nameTokens(s) { return (String(s).toLowerCase().match(/[a-z0-9]+/g)) || []; }
-// Resolve an app to its CPE token-groups, preferring the most specific entry; null = unmapped.
-function appCpeGroups(appName) {
-  const toks = new Set(nameTokens(appName));
-  let best = null;
-  for (const e of CPE_MAP) if (e.app.every(t => toks.has(t)) && (!best || e.app.length > best.app.length)) best = e;
-  return best ? best.cpe : null;
-}
-// Vendor+product token set for one cpeMatch entry.
-function cpeMatchTokens(m) {
-  const p = (m.criteria || "").split(":");
-  return new Set([...nameTokens(p[3] || ""), ...nameTokens(p[4] || "")]);
-}
-// Does this cpeMatch belong to the app described by `groups`? (null groups → accept all.)
-function cpeMatchIsForApp(m, groups) {
-  if (!groups) return true;
-  const tk = cpeMatchTokens(m);
-  return groups.some(g => g.every(t => tk.has(t)));
-}
-
-// "affected" | "not-affected" | "unknown" for installed version `v` vs a CVE.
-// `groups` (from appCpeGroups) restricts evaluation to the app's own CPE product.
-function versionStatus(v, cve, groups) {
-  if (!v || /unknown/i.test(v)) return "unknown";
-  let matches = cpeMatches(cve).filter(m => m.vulnerable);
-  if (!matches.length) return "unknown";
-  if (groups) {
-    const mine = matches.filter(m => cpeMatchIsForApp(m, groups));
-    if (!mine.length) return "not-affected"; // no CPE for this product → cross-product noise
-    matches = mine;
-  }
-  let sawConstraint=false, sawAllVersions=false;
-  for (const m of matches) {
-    const cpeVer=(m.criteria||"").split(":")[5];
-    const pinned = cpeVer && cpeVer!=="*" && cpeVer!=="-";
-    const ranged = m.versionStartIncluding||m.versionStartExcluding||m.versionEndIncluding||m.versionEndExcluding;
-    if (pinned)      { sawConstraint=true; if (cmpVer(v,cpeVer)===0) return "affected"; }
-    else if (ranged) { sawConstraint=true; if (inRange(v,m))         return "affected"; }
-    else             sawAllVersions=true; // version "*" with no bounds → can't confirm OR exclude
-  }
-  if (sawAllVersions) return "unknown";              // unbounded match — keep, but don't claim certainty
-  return sawConstraint ? "not-affected" : "unknown"; // bounded ranges all excluded v → safe to hide
-}
 
 // ─── CVE + KEV ───────────────────────────────────────────────────────────────
 // NVD throttles unauthenticated callers to ~5 requests / 30s (rolling); with a
