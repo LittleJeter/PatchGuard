@@ -8,12 +8,21 @@ id      = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 # wrangler secret put ANTHROPIC_API_KEY
 # wrangler secret put PATCHGUARD_APP_TOKEN   (openssl rand -hex 32)
 
-# Local dev only: also accept http://localhost:* origins.
-# NEVER set this in the production environment.
+# Defaults are the SAFE ones, so a bare `wrangler deploy` cannot accidentally
+# ship the permissive configuration:
+#   ALLOW_DEV_ORIGINS = "false"  → only the packaged app's tauri:// origins.
+# Localhost origins are opt-in and live in [env.dev], used by `wrangler dev`.
 [vars]
+ALLOW_DEV_ORIGINS = "false"
+
+# Local development only — never deployed to the production worker.
+#   wrangler dev --env dev
+[env.dev]
+name = "patchguard-proxy-dev"
+[env.dev.vars]
 ALLOW_DEV_ORIGINS = "true"
+
 [env.production]
 name = "patchguard-proxy"
-# Production accepts only the packaged app's tauri:// origins (ALLOW_DEV_ORIGINS unset).
 [env.production.vars]
 ALLOW_DEV_ORIGINS = "false"

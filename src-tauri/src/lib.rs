@@ -1,18 +1,28 @@
 // src-tauri/src/lib.rs — PatchGuard Pro backend
 //
 // Security guarantees enforced here (never remove):
-//   • validate_package_id()  — allowlist before any winget/brew shell exec
-//   • validate_url()         — scheme + content check before OS shell open
+//   • validate_package_id()  — allowlist before any winget/brew exec, and no
+//                              leading '-' so an ID can never act as a flag
+//   • validate_url()         — scheme + RFC 3986 charset + no userinfo before
+//                              the URL reaches the OS opener
+//   • no shell on any path   — every exec is a direct CreateProcess/execve with
+//                              argv passed as data; notably NOT `cmd /C start`
 //   • --disable-interactivity on winget — no UAC prompt injection
 //   • open "--" on macOS    — no URL-as-flag injection
 //   • stdout capped at 4096 chars — no log flooding
 
 use serde::{Deserialize, Serialize};
+// Only scan_windows_registry uses this, and that function is Windows-gated —
+// so the import has to be gated too or it is an unused import (and therefore,
+// under CI's `clippy -D warnings`, a build failure) on macOS and Linux.
+#[cfg(target_os = "windows")]
 use std::collections::HashMap;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager,
+    // Emitter carries `emit` in Tauri 2 (it used to hang off Manager) — every
+    // tray action and the background scheduler emit events to the webview.
+    AppHandle, Emitter, Manager,
 };
 
 // ─── DATA TYPES ──────────────────────────────────────────────────────────────
@@ -49,12 +59,14 @@ pub struct PatchResult {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+/// Deliberately minimal. Hostname and username were previously collected and
+/// surfaced in the title bar; both routinely embed the owner's real name
+/// ("Alex-MacBook-Pro"), which then leaks into any screenshot or bug report.
+/// Nothing in the product needed them, so they are no longer read at all.
 pub struct SystemInfo {
     pub os: String,
     pub os_version: String,
     pub arch: String,
-    pub hostname: String,
-    pub username: String,
     pub winget_available: bool,
     pub brew_available: bool,
 }
@@ -90,15 +102,18 @@ pub struct StoredScanData {
     pub kev_exposed: usize,
 }
 
+/// `email_digest`/`email_address`/`launch_at_login` used to live here as
+/// toggles with no implementation behind them. They are gone rather than
+/// disabled: a security product that offers a weekly-email switch it never
+/// honours is worse than one that doesn't offer it. Unknown keys left in an
+/// existing settings.json are ignored by serde, so old files still load.
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(default)]
 pub struct UserSettings {
     pub scan_interval_hours: u32,
     pub auto_patch: bool,
     pub notify_on_critical: bool,
     pub notify_on_kev: bool,
-    pub email_digest: bool,
-    pub email_address: Option<String>,
-    pub launch_at_login: bool,
     pub onboarding_complete: bool,
 }
 
@@ -109,9 +124,6 @@ impl Default for UserSettings {
             auto_patch: false,
             notify_on_critical: true,
             notify_on_kev: true,
-            email_digest: false,
-            email_address: None,
-            launch_at_login: false,
             onboarding_complete: false,
         }
     }
@@ -120,6 +132,10 @@ impl Default for UserSettings {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct UpdateInfo {
     pub available: bool,
+    /// False when this build has no release repository compiled in. The UI must
+    /// say "update checks aren't configured" rather than "you're up to date" —
+    /// a security tool that reports a stale build as current is lying.
+    pub configured: bool,
     pub current_version: String,
     pub latest_version: Option<String>,
     pub release_notes: Option<String>,
@@ -152,27 +168,47 @@ fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<(), Str
 fn validate_package_id(id: &str) -> Result<(), String> {
     if id.is_empty() { return Err("Package ID must not be empty".into()); }
     if id.len() > 128 { return Err("Package ID exceeds maximum length of 128 characters".into()); }
+    // The character allowlist is what actually does the work: every shell
+    // metacharacter, quote, space and path separator is outside it.
     if !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')) {
         return Err(format!("Package ID '{}' contains invalid characters", id.chars().take(40).collect::<String>()));
     }
-    let forbidden = ["..", "//", "\\", "/", "\n", "\r", "\t", ";", "&&", "||",
-                     "|", "`", "$", "(", ")", "{", "}", "<", ">", "\"", "'", "~", "@", "!"];
-    for seq in forbidden {
-        if id.contains(seq) { return Err(format!("Package ID contains forbidden sequence '{}'", seq)); }
-    }
+    // An ID starting with '-' would be read by winget/brew as a flag rather than
+    // a package, letting a crafted name reach an option we never intended to
+    // pass. There is no shell here, so this is the argument-level equivalent of
+    // the metacharacter check above.
+    if id.starts_with('-') { return Err("Package ID must not start with '-'".into()); }
+    // '.' is inside the allowlist, so "…/.." style traversal is still worth
+    // excluding explicitly; every other sequence below is already unreachable.
+    if id.contains("..") { return Err("Package ID must not contain '..'".into()); }
     Ok(())
 }
 
-/// Validates a URL before passing to the OS shell opener.
+/// Punctuation permitted in a URL — the RFC 3986 reserved + unreserved sets.
+/// Everything outside it (whitespace, quotes, backslash, control characters,
+/// `< > | ^` and backtick) is rejected, so a URL can never break out of the
+/// single argv slot it is passed in, nor smuggle a newline into a header.
+const URL_SAFE_PUNCT: &str = "-._~:/?#[]@!$&'()*+,;=%";
+
+/// Validates a URL before it is handed to the OS opener.
+///
+/// URLs reaching here can originate in NVD-supplied CVE reference data, so they
+/// are treated as untrusted input rather than as something the app composed.
 fn validate_url(url: &str) -> Result<(), String> {
     if url.len() > 2048 { return Err("URL exceeds maximum length".into()); }
-    if !url.starts_with("https://") && !url.starts_with("http://") {
-        return Err("Only https:// and http:// URLs are permitted".into());
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .ok_or("Only https:// and http:// URLs are permitted")?;
+    if !url.chars().all(|c| c.is_ascii_alphanumeric() || URL_SAFE_PUNCT.contains(c)) {
+        return Err("URL contains characters that are not permitted".into());
     }
-    let lower = url.to_lowercase();
-    for blocked in ["javascript:", "data:", "file:", "vbscript:", "ftp:", "blob:", "\n", "\r", "\x00"] {
-        if lower.contains(blocked) { return Err(format!("URL contains disallowed content '{}'", blocked)); }
-    }
+    // Authority is everything before the first '/', '?' or '#'.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() { return Err("URL has no host".into()); }
+    // Reject userinfo: in "https://www.trusted.com@evil.example" the host a
+    // person reads is not the host the browser opens.
+    if authority.contains('@') { return Err("URL must not contain userinfo".into()); }
     Ok(())
 }
 
@@ -324,7 +360,7 @@ fn scan_windows_registry() -> Vec<InstalledApp> {
         }
     }
     let mut v: Vec<InstalledApp> = apps.into_values().collect();
-    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    v.sort_by_key(|a| a.name.to_lowercase());
     v
 }
 
@@ -340,12 +376,15 @@ fn scan_macos_apps() -> Vec<InstalledApp> {
                 if path.extension().and_then(|e| e.to_str()) != Some("app") { continue; }
                 let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Unknown").to_string();
                 let plist = path.join("Contents/Info.plist");
-                let version = plist.exists().then(|| {
+                let version = if plist.exists() {
                     Command::new("defaults")
                         .args(["read", &plist.to_string_lossy(), "CFBundleShortVersionString"])
-                        .output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .output()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                         .unwrap_or_default()
-                }).unwrap_or_default();
+                } else {
+                    String::new()
+                };
                 apps.push(InstalledApp {
                     name, version, publisher: "Unknown".into(),
                     install_date: None, install_location: Some(path.to_string_lossy().into()),
@@ -368,7 +407,7 @@ fn scan_macos_apps() -> Vec<InstalledApp> {
             }
         }
     }
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps.sort_by_key(|a| a.name.to_lowercase());
     apps
 }
 
@@ -435,8 +474,6 @@ async fn get_system_info() -> Result<SystemInfo, String> {
     Ok(SystemInfo {
         os: std::env::consts::OS.into(), os_version: get_os_version(),
         arch: std::env::consts::ARCH.into(),
-        hostname: std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "unknown".into()),
-        username: std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "unknown".into()),
         winget_available, brew_available,
     })
 }
@@ -643,11 +680,22 @@ async fn get_available_updates() -> Result<Vec<String>, String> {
     #[allow(unreachable_code)] Ok(vec![])
 }
 
+/// Open a URL in the user's default browser.
+///
+/// Note what this deliberately does NOT do on Windows: `cmd /C start "" <url>`.
+/// cmd.exe re-parses its command line, and Rust only quotes arguments that
+/// contain whitespace — so a URL carrying `&` (perfectly legal in a query
+/// string) would be split by cmd into a second command, and `%VAR%` would be
+/// expanded. rundll32 takes the URL as one CreateProcess argument with no shell
+/// anywhere in the path.
 #[tauri::command]
 async fn open_url(url: String) -> Result<(), String> {
     validate_url(&url)?;
     #[cfg(target_os = "windows")]
-    std::process::Command::new("cmd").args(["/C", "start", "", &url]).spawn().map_err(|e| format!("Failed to open URL: {}", e))?;
+    std::process::Command::new("rundll32")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(&url)
+        .spawn().map_err(|e| format!("Failed to open URL: {}", e))?;
     #[cfg(target_os = "macos")]
     std::process::Command::new("open").arg("--").arg(&url).spawn().map_err(|e| format!("Failed to open URL: {}", e))?;
     #[cfg(target_os = "linux")]
@@ -655,10 +703,21 @@ async fn open_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Persist a scan.
+///
+/// `last_scan.json` is the live snapshot and is rewritten on every change, so
+/// the app can restore what it was showing on next launch.
+///
+/// `scan_history.json` keeps one row per *completed run*, which is why
+/// `append_history` exists. The frontend saves after each individual app
+/// finishes, and appending every time meant a 30-app scan wrote 30 rows —
+/// rolling the entire 30-entry history off the end in a single pass and
+/// leaving the trend chart plotting one scan against itself.
 #[tauri::command]
-async fn save_scan_results(app_handle: AppHandle, data: StoredScanData) -> Result<(), String> {
+async fn save_scan_results(app_handle: AppHandle, data: StoredScanData, append_history: Option<bool>) -> Result<(), String> {
     let dir = data_dir(&app_handle);
     write_json(&dir.join("last_scan.json"), &data)?;
+    if !append_history.unwrap_or(true) { return Ok(()); }
     let hist_path = dir.join("scan_history.json");
     let mut hist: Vec<StoredScanData> = read_json(&hist_path).unwrap_or_default();
     hist.insert(0, data);
@@ -693,16 +752,43 @@ async fn clear_all_data(app_handle: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// GitHub repository that publishes releases, as "owner/name", baked in at
+/// build time:  PATCHGUARD_UPDATE_REPO=owner/patchguard-pro npm run tauri build
+///
+/// Unset — the default — means this build has no release channel. That is
+/// reported to the UI as `configured: false`; the previous code shipped a
+/// `YOUR_ORG` placeholder whose 404 was indistinguishable from "no update", so
+/// every build silently told the user it was current.
+const UPDATE_REPO: Option<&str> = option_env!("PATCHGUARD_UPDATE_REPO");
+
+/// "owner/name", conservative characters only — this is interpolated into a URL.
+fn valid_repo_slug(slug: &str) -> bool {
+    let mut parts = slug.split('/');
+    let (owner, name, extra) = (parts.next(), parts.next(), parts.next());
+    if extra.is_some() { return false; }
+    match (owner, name) {
+        (Some(o), Some(n)) => [o, n].iter().all(|p| {
+            !p.is_empty() && p.len() <= 100
+                && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        }),
+        _ => false,
+    }
+}
+
 #[tauri::command]
 async fn check_for_updates(app_handle: AppHandle) -> Result<UpdateInfo, String> {
     let current = app_handle.package_info().version.to_string();
-    // TODO: replace YOUR_ORG with your GitHub org before shipping
-    let api_url = "https://api.github.com/repos/YOUR_ORG/patchguard-pro/releases/latest";
+    let unconfigured = || UpdateInfo {
+        available: false, configured: false, current_version: current.clone(),
+        latest_version: None, release_notes: None, download_url: None,
+    };
+    let Some(repo) = UPDATE_REPO.filter(|r| valid_repo_slug(r)) else { return Ok(unconfigured()) };
+    let api_url = format!("https://api.github.com/repos/{}/releases/latest", repo);
     let client = reqwest::Client::builder()
         .user_agent(format!("PatchGuard-Pro/{}", current))
         .timeout(std::time::Duration::from_secs(8))
         .build().map_err(|e| e.to_string())?;
-    match client.get(api_url).send().await {
+    match client.get(&api_url).send().await {
         Ok(resp) if resp.status().is_success() => {
             let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
             let latest = json["tag_name"].as_str().unwrap_or("").trim_start_matches('v').to_string();
@@ -715,19 +801,44 @@ async fn check_for_updates(app_handle: AppHandle) -> Result<UpdateInfo, String> 
                     || cfg!(target_os = "linux") && name.ends_with(".AppImage")
                 }))
                 .and_then(|a| a["browser_download_url"].as_str()).map(String::from);
-            Ok(UpdateInfo { available: !latest.is_empty() && latest != current, current_version: current, latest_version: Some(latest), release_notes: notes, download_url: dl_url })
+            Ok(UpdateInfo { available: !latest.is_empty() && latest != current, configured: true, current_version: current, latest_version: Some(latest), release_notes: notes, download_url: dl_url })
         }
-        _ => Ok(UpdateInfo { available: false, current_version: current, latest_version: None, release_notes: None, download_url: None }),
+        // Reachable repo, unreachable network: still "configured", but with no
+        // latest version to compare against.
+        _ => Ok(UpdateInfo { available: false, configured: true, current_version: current, latest_version: None, release_notes: None, download_url: None }),
     }
+}
+
+/// Generation counter for the background-scan timer. Every call to
+/// `spawn_scheduler` bumps it, and a running timer thread retires as soon as it
+/// sees a newer generation. Without this, each change of the interval in
+/// Settings left the previous thread alive forever, so a user who tried three
+/// intervals ended up with three timers all firing scans.
+static SCHED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn spawn_scheduler(app_handle: AppHandle, interval_hours: u32) {
+    use std::sync::atomic::Ordering;
+    // Bump before the early return so "Manual only" (0) also cancels the
+    // timer that is currently running.
+    let my_gen = SCHED_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    if interval_hours == 0 { return; }
+    std::thread::spawn(move || {
+        // Sleep in one-minute ticks rather than one long sleep, so a superseded
+        // timer exits promptly instead of after the whole interval.
+        let ticks = u64::from(interval_hours) * 60;
+        loop {
+            for _ in 0..ticks {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                if SCHED_GEN.load(Ordering::SeqCst) != my_gen { return; }
+            }
+            if app_handle.emit("scheduled-scan-due", ()).is_err() { return; }
+        }
+    });
 }
 
 #[tauri::command]
 async fn start_scheduler(app_handle: AppHandle, interval_hours: u32) -> Result<(), String> {
-    if interval_hours == 0 { return Ok(()); }
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_secs(u64::from(interval_hours) * 3600));
-        let _ = app_handle.emit("scheduled-scan-due", ());
-    });
+    spawn_scheduler(app_handle, interval_hours);
     Ok(())
 }
 
@@ -741,14 +852,7 @@ pub fn run() {
         .setup(|app| {
             let app_handle = app.handle().clone();
             let settings: UserSettings = read_json(&data_dir(&app_handle).join("settings.json")).unwrap_or_default();
-            if settings.scan_interval_hours > 0 {
-                let h = app_handle.clone();
-                let hrs = settings.scan_interval_hours;
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(std::time::Duration::from_secs(u64::from(hrs) * 3600));
-                    let _ = h.emit("scheduled-scan-due", ());
-                });
-            }
+            spawn_scheduler(app_handle, settings.scan_interval_hours);
             let show_i   = MenuItem::with_id(app, "show",   "Open PatchGuard",   true, None::<&str>)?;
             let scan_i   = MenuItem::with_id(app, "scan",   "Scan Now",          true, None::<&str>)?;
             let update_i = MenuItem::with_id(app, "update", "Check for Updates", true, None::<&str>)?;
@@ -758,7 +862,7 @@ pub fn run() {
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("PatchGuard Pro")
                 .menu(&menu)
-                .menu_on_left_click(false)
+                .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "quit"   => app.exit(0),
                     "show"   => { if let Some(w) = app.get_webview_window("main") { let _ = w.show(); let _ = w.set_focus(); } }
@@ -807,6 +911,15 @@ mod tests {
         assert!(validate_package_id("foo\\..\\system32").is_err());
         assert!(validate_package_id("~/malicious").is_err());
     }
+    #[test] fn package_id_leading_dash_rejected() {
+        // A leading '-' would be parsed by winget/brew as a flag, not a package.
+        for attack in ["--help", "-v", "--uninstall", "-rf"] {
+            assert!(validate_package_id(attack).is_err(), "Should reject flag-like id: '{}'", attack);
+        }
+        // A '-' anywhere else is ordinary and must still be accepted.
+        assert!(validate_package_id("Adobe.Acrobat.Reader.64-bit").is_ok());
+    }
+
     #[test] fn valid_urls_pass() {
         for url in ["https://www.google.com/chrome/","https://nvd.nist.gov/vuln/detail/CVE-2024-1234","http://localhost:5173"] {
             assert!(validate_url(url).is_ok(), "Should be valid: '{}'", url);
@@ -823,6 +936,72 @@ mod tests {
     }
     #[test] fn oversized_url_rejected() {
         assert!(validate_url(&format!("https://example.com/{}", "a".repeat(2048))).is_err());
+    }
+    #[test] fn url_query_strings_are_preserved() {
+        // '&' is legal in a URL and must NOT be stripped or rejected — the
+        // Windows opener no longer goes through cmd.exe, so it is inert.
+        assert!(validate_url("https://nvd.nist.gov/vuln/search?a=1&b=2").is_ok());
+        assert!(validate_url("https://example.com/path%20x?q=a+b#frag").is_ok());
+    }
+    #[test] fn url_rejects_characters_outside_rfc3986() {
+        for url in [
+            "https://example.com/a b",       // space — argv splitting
+            "https://example.com/\"x",       // quote
+            "https://example.com/a\\b",      // backslash
+            "https://example.com/a^b",       // cmd escape character
+            "https://example.com/a|b",       // pipe
+            "https://example.com/a`b",       // backtick
+            "https://example.com/a<b",
+            "https://example.com/a>b",
+            "https://example.com/a\u{0}b",    // NUL
+            "https://exämple.com/",          // non-ASCII (must arrive punycoded)
+        ] {
+            assert!(validate_url(url).is_err(), "Should reject: '{}'", url);
+        }
+    }
+    #[test] fn url_userinfo_rejected() {
+        // The host a person reads is not the host that opens.
+        assert!(validate_url("https://www.microsoft.com@evil.example/").is_err());
+        assert!(validate_url("http://user:pass@evil.example/").is_err());
+        // An '@' after the authority is ordinary path data.
+        assert!(validate_url("https://example.com/users/@someone").is_ok());
+    }
+    #[test] fn url_without_host_rejected() {
+        assert!(validate_url("https://").is_err());
+        assert!(validate_url("https:///path").is_err());
+    }
+
+    // ── update-channel slug ───────────────────────────────────────────────────
+
+    #[test] fn repo_slug_validation() {
+        assert!(valid_repo_slug("owner/patchguard-pro"));
+        assert!(valid_repo_slug("some_org.name/repo.name"));
+        for bad in ["", "owner", "owner/", "/repo", "owner/repo/extra",
+                    "owner/re po", "owner/../etc", "own;er/repo"] {
+            assert!(!valid_repo_slug(bad), "Should reject slug: '{}'", bad);
+        }
+    }
+
+    // ── settings compatibility ────────────────────────────────────────────────
+
+    #[test] fn settings_load_from_older_file_with_removed_keys() {
+        // A settings.json written before email_digest/launch_at_login were
+        // removed must still load, keeping the values that do still exist.
+        let old = r#"{"scan_interval_hours":6,"auto_patch":true,"notify_on_critical":false,
+                      "notify_on_kev":true,"email_digest":true,"email_address":"a@b.c",
+                      "launch_at_login":true,"onboarding_complete":true}"#;
+        let s: UserSettings = serde_json::from_str(old).expect("old settings must still parse");
+        assert_eq!(s.scan_interval_hours, 6);
+        assert!(s.auto_patch);
+        assert!(!s.notify_on_critical);
+        assert!(s.onboarding_complete);
+    }
+
+    #[test] fn settings_load_from_partial_file() {
+        // Missing keys fall back to the field defaults rather than failing.
+        let s: UserSettings = serde_json::from_str(r#"{"scan_interval_hours":12}"#).unwrap();
+        assert_eq!(s.scan_interval_hours, 12);
+        assert!(!s.auto_patch);
     }
 
     // ── winget fuzzy map ──────────────────────────────────────────────────────

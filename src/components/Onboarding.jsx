@@ -11,8 +11,8 @@ const STEPS = [
     choices:[{label:"Every 6 hours",value:6,badge:"Most Secure"},{label:"Every 24 hours",value:24,badge:"Recommended"},{label:"Every week",value:168},{label:"Manual only",value:0}]},
   { id:"notifications", title:"What should we alert you about?", sub:"OS notifications — no spam", icon:"bell", cta:"Continue",
     toggles:[{key:"notify_on_critical",label:"Critical vulnerabilities (CVSS 9.0+)",def:true},{key:"notify_on_kev",label:"Actively-exploited CVEs (CISA KEV)",def:true}]},
-  { id:"ready", title:"You're protected", sub:"Running your first scan now…", icon:"check",
-    body:"PatchGuard is now active in your system tray. Use the Scan Center to drill into individual apps, or let the dashboard show you the big picture.", cta:"Open Dashboard" },
+  { id:"ready", title:"You're all set", sub:"Your first scan starts when you continue", icon:"check",
+    body:"PatchGuard will inventory your installed apps and check each one against NVD and CISA KEV. It stays available in your system tray, and you can drill into any single app from the Applications tab.", cta:"Open Dashboard" },
 ];
 
 const S = { "--bg":"#F5F7FB","--bg1":"#FFFFFF","--bg2":"#F1F4F9","--line":"rgba(15,23,42,0.08)","--line2":"rgba(15,23,42,0.12)","--txt":"#0F172A","--txt2":"#475569","--txt3":"#64748B","--acc":"#7c6ff7","--acc2":"rgba(124,111,247,0.15)" };
@@ -30,10 +30,12 @@ export default function Onboarding({ onComplete }) {
         <div style={{ display:"flex",justifyContent:"center",marginBottom:22 }}>
           <LogoWordmark size={19} glow/>
         </div>
-        <div style={{ display:"flex",gap:8,justifyContent:"center",marginBottom:24 }}>
+        <div role="progressbar" aria-valuemin={1} aria-valuemax={STEPS.length} aria-valuenow={step+1}
+          aria-label={`Setup step ${step+1} of ${STEPS.length}`}
+          style={{ display:"flex",gap:8,justifyContent:"center",marginBottom:24 }}>
           {STEPS.map((_,i) => <div key={i} style={{ width:8,height:8,borderRadius:"50%",background:i<=step?S["--acc"]:"rgba(15,23,42,0.1)",transition:"background 0.3s" }}/>)}
         </div>
-        <div style={{ background:S["--bg1"],border:`1px solid ${S["--line2"]}`,borderRadius:16,padding:"32px 32px 28px",minHeight:320 }}>
+        <div style={{ background:S["--bg1"],border:`1px solid ${S["--line2"]}`,borderRadius:16,padding:"32px 32px 28px",minHeight:320,display:"flex",flexDirection:"column",justifyContent:"center" }}>
           {cur.id==="welcome"
             ? <div style={{ marginBottom:18 }}><LogoMark size={52} glow/></div>
             : <div style={{ width:48,height:48,borderRadius:12,background:S["--acc2"],border:`1px solid rgba(124,111,247,0.3)`,display:"flex",alignItems:"center",justifyContent:"center",color:"#6D28D9",marginBottom:18 }}><Icon name={cur.icon} size={23}/></div>}
@@ -53,7 +55,7 @@ export default function Onboarding({ onComplete }) {
           {cur.choices && (
             <div style={{ display:"flex",flexDirection:"column",gap:7 }}>
               {cur.choices.map(c => (
-                <button key={c.value} onClick={() => setCfg(s => ({ ...s, scan_interval_hours: c.value }))} style={{ background:cfg.scan_interval_hours===c.value?S["--acc2"]:"rgba(15,23,42,0.025)",border:`1px solid ${cfg.scan_interval_hours===c.value?"rgba(124,111,247,0.45)":S["--line"]}`,color:cfg.scan_interval_hours===c.value?S["--txt"]:S["--txt2"],borderRadius:8,padding:"11px 14px",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",fontFamily:"inherit",fontSize:13,fontWeight:500 }}>
+                <button key={c.value} type="button" aria-pressed={cfg.scan_interval_hours===c.value} onClick={() => setCfg(s => ({ ...s, scan_interval_hours: c.value }))} style={{ background:cfg.scan_interval_hours===c.value?S["--acc2"]:"rgba(15,23,42,0.025)",border:`1px solid ${cfg.scan_interval_hours===c.value?"rgba(124,111,247,0.45)":S["--line"]}`,color:cfg.scan_interval_hours===c.value?S["--txt"]:S["--txt2"],borderRadius:8,padding:"11px 14px",cursor:"pointer",display:"flex",justifyContent:"space-between",alignItems:"center",fontFamily:"inherit",fontSize:13,fontWeight:500 }}>
                   <span>{c.label}</span>
                   <div style={{ display:"flex",alignItems:"center",gap:7 }}>
                     {c.badge && <span style={{ background:S["--acc2"],color:S["--acc"],fontSize:9,padding:"2px 7px",borderRadius:3,fontFamily:"JetBrains Mono,monospace",fontWeight:700 }}>{c.badge}</span>}
@@ -66,19 +68,21 @@ export default function Onboarding({ onComplete }) {
           {cur.toggles && (
             <div style={{ display:"flex",flexDirection:"column",gap:9 }}>
               {cur.toggles.map(t => (
-                <div key={t.key} onClick={() => setCfg(s => ({ ...s, [t.key]: !s[t.key] }))} style={{ display:"flex",justifyContent:"space-between",alignItems:"center",padding:"12px 14px",background:S["--bg2"],border:`1px solid ${S["--line"]}`,borderRadius:8,cursor:"pointer" }}>
+                <button key={t.key} type="button" role="switch" aria-checked={!!cfg[t.key]}
+                  onClick={() => setCfg(s => ({ ...s, [t.key]: !s[t.key] }))}
+                  style={{ width:"100%",font:"inherit",textAlign:"left",display:"flex",justifyContent:"space-between",alignItems:"center",gap:12,padding:"12px 14px",background:S["--bg2"],border:`1px solid ${S["--line"]}`,borderRadius:8,cursor:"pointer" }}>
                   <span style={{ fontSize:13,color:S["--txt2"] }}>{t.label}</span>
-                  <div style={{ width:36,height:20,borderRadius:10,background:cfg[t.key]?S["--acc"]:"rgba(15,23,42,0.1)",position:"relative",transition:"background 0.2s",flexShrink:0 }}>
-                    <div style={{ position:"absolute",top:3,left:cfg[t.key]?17:3,width:14,height:14,borderRadius:"50%",background:"white",transition:"left 0.2s" }}/>
-                  </div>
-                </div>
+                  <span aria-hidden="true" style={{ width:36,height:20,borderRadius:10,background:cfg[t.key]?S["--acc"]:"rgba(15,23,42,0.1)",position:"relative",transition:"background 0.2s",flexShrink:0,display:"block" }}>
+                    <span style={{ position:"absolute",top:3,left:cfg[t.key]?19:3,width:14,height:14,borderRadius:"50%",background:"white",transition:"left 0.2s",display:"block" }}/>
+                  </span>
+                </button>
               ))}
             </div>
           )}
         </div>
         <div style={{ display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:14 }}>
-          {step>0 ? <button onClick={() => setStep(s=>s-1)} style={{ background:"none",border:"none",color:S["--txt3"],cursor:"pointer",fontFamily:"inherit",fontSize:13 }}>← Back</button> : <div/>}
-          <button onClick={next} style={{ background:`linear-gradient(135deg,#4f46e5,#7c3aed)`,border:"none",color:"white",padding:"11px 28px",borderRadius:9,cursor:"pointer",fontFamily:"inherit",fontWeight:600,fontSize:13,boxShadow:"0 4px 16px rgba(99,102,241,0.3)" }}>{cur.cta} →</button>
+          {step>0 ? <button type="button" onClick={() => setStep(s=>s-1)} style={{ background:"none",border:"none",color:S["--txt3"],cursor:"pointer",fontFamily:"inherit",fontSize:13 }}>← Back</button> : <div/>}
+          <button type="button" onClick={next} style={{ background:"linear-gradient(135deg,#8b7dff,#6d5ef0)",border:"none",color:"white",padding:"11px 28px",borderRadius:9,cursor:"pointer",fontFamily:"inherit",fontWeight:600,fontSize:13,boxShadow:"0 4px 16px rgba(109,94,240,0.35)" }}>{cur.cta} →</button>
         </div>
       </div>
     </div>

@@ -92,7 +92,8 @@ export default function History({ notify }) {
 
         return (
           <div key={scan.scan_id} style={{ background:"rgba(15,23,42,0.025)",border:"1px solid rgba(15,23,42,0.1)",borderRadius:9,overflow:"hidden",marginBottom:6 }}>
-            <div onClick={() => setExpanded(isExp ? null : scan.scan_id)} style={{ padding:"12px 15px",display:"flex",alignItems:"center",gap:13,cursor:"pointer" }}>
+            <button type="button" aria-expanded={isExp} onClick={() => setExpanded(isExp ? null : scan.scan_id)}
+              style={{ width:"100%",font:"inherit",textAlign:"left",background:"none",border:"none",color:"inherit",padding:"12px 15px",display:"flex",alignItems:"center",gap:13,cursor:"pointer" }}>
               <svg width={44} height={44} viewBox="0 0 44 44" style={{ flexShrink:0 }}>
                 <circle cx={22} cy={22} r={r} fill="none" stroke="rgba(15,23,42,0.06)" strokeWidth={5}/>
                 <circle cx={22} cy={22} r={r} fill="none" stroke={rc} strokeWidth={5}
@@ -100,27 +101,27 @@ export default function History({ notify }) {
                   strokeLinecap="round" transform="rotate(-90 22 22)"/>
                 <text x={22} y={26} textAnchor="middle" fill="#0F172A" fontSize={10} fontWeight={600} fontFamily="JetBrains Mono,monospace">{scan.risk_score}</text>
               </svg>
-              <div style={{ flex:1 }}>
-                <div style={{ display:"flex",alignItems:"center",gap:7,marginBottom:3,flexWrap:"wrap" }}>
+              <span style={{ flex:1,display:"block" }}>
+                <span style={{ display:"flex",alignItems:"center",gap:7,marginBottom:3,flexWrap:"wrap" }}>
                   <span style={{ fontSize:13,fontWeight:500 }}>{i===0?"Latest Scan":date.toLocaleDateString("en-US",{month:"short",day:"numeric",year:"numeric"})}</span>
                   {i===0 && <span style={{ background:"rgba(124,111,247,0.12)",color:"#6D28D9",fontSize:9,padding:"1px 6px",borderRadius:3,fontFamily:"JetBrains Mono,monospace",fontWeight:700 }}>LATEST</span>}
                   {kev>0 && <span style={{ background:"rgba(220,38,38,0.1)",color:"#DC2626",fontSize:9,padding:"1px 6px",borderRadius:3,fontFamily:"JetBrains Mono,monospace",fontWeight:700 }}>KEV ×{kev}</span>}
-                </div>
-                <div style={{ display:"flex",gap:10,fontSize:10,fontFamily:"JetBrains Mono,monospace",color:"#64748B" }}>
+                </span>
+                <span style={{ display:"flex",gap:10,fontSize:10,fontFamily:"JetBrains Mono,monospace",color:"#64748B" }}>
                   <span>{date.toLocaleTimeString("en-US",{hour:"2-digit",minute:"2-digit"})}</span>
                   <span>{scan.results.length}/{scan.total_apps} apps</span>
                   {critCount>0 && <span style={{ color:"#DC2626" }}>{critCount} critical</span>}
                   <span>{totalCVEs} CVEs total</span>
-                </div>
-              </div>
-              <span style={{ color:"#64748B",fontSize:10 }}>{isExp?"▲":"▼"}</span>
-            </div>
+                </span>
+              </span>
+              <span aria-hidden="true" style={{ color:"#64748B",fontSize:10 }}>{isExp?"▲":"▼"}</span>
+            </button>
 
             {isExp && (
               <div style={{ borderTop:"1px solid rgba(15,23,42,0.05)",padding:"10px 15px 13px",background:"rgba(15,23,42,0.03)" }}>
                 <div style={{ fontSize:9,fontFamily:"JetBrains Mono,monospace",color:"#64748B",letterSpacing:1.5,marginBottom:8,textTransform:"uppercase" }}>App Results</div>
                 <div style={{ display:"flex",flexDirection:"column",gap:4,maxHeight:250,overflowY:"auto" }}>
-                  {scan.results.sort((a,b) => Math.max(...b.cves.map(c=>c.score),0) - Math.max(...a.cves.map(c=>c.score),0)).map(r => {
+                  {[...scan.results].sort((a,b) => Math.max(...b.cves.map(c=>c.score),0) - Math.max(...a.cves.map(c=>c.score),0)).map(r => {
                     const mx = Math.max(...r.cves.map(c=>c.score),0);
                     const sev = mx>=9?"CRITICAL":mx>=7?"HIGH":mx>=4?"MEDIUM":mx>0?"LOW":"NONE";
                     return (

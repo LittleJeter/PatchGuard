@@ -10,7 +10,8 @@ import { Icon, NAV_ICON } from "./components/Icons.jsx";
 import Help from "./components/Help.jsx";
 import { InfoTip } from "./components/InfoTip.jsx";
 import { versionStatus, appCpeGroups } from "./lib/cveMatch.js";
-import { loadSettings, saveSettings, saveScanResults, buildScanData, startScheduler, defaultSettings } from "./hooks/useStorage.js";
+import { loadSettings, saveSettings, saveScanResults, buildScanData, startScheduler, defaultSettings,
+         loadLastScan, hydrateScanResults, APP_VERSION } from "./hooks/useStorage.js";
 
 // ─── TAURI BRIDGE ────────────────────────────────────────────────────────────
 // Browser-only: remember which apps were "patched" so the mock scanner reports a
@@ -18,7 +19,7 @@ import { loadSettings, saveSettings, saveScanResults, buildScanData, startSchedu
 const _mockPatched = {};
 const invoke = window.__TAURI__?.core?.invoke || window.__TAURI__?.tauri?.invoke
   || (async (cmd, args) => {
-    if (cmd === "get_system_info")      return { os:"windows", os_version:"Windows 11", arch:"x86_64", hostname:"MY-PC", username:"User", winget_available:true, brew_available:false };
+    if (cmd === "get_system_info")      return { os:"windows", os_version:"Windows 11", arch:"x86_64", winget_available:true, brew_available:false };
     if (cmd === "scan_installed_apps")  { await new Promise(r => setTimeout(r, 600)); return { platform:"windows", total:MOCK_APPS.length, scan_time_ms:284, apps:MOCK_APPS.map(a => _mockPatched[a.name] ? { ...a, version:_mockPatched[a.name] } : a) }; }
     if (cmd === "patch_app")            { const nm=args?.appName||"App"; const perMachine=/7-?zip|notepad|\bgit\b|python|winrar/i.test(nm); if (!args?.elevated && perMachine) return { app_name:nm, success:false, needs_elevation:true, message:"Needs administrator access to update", stdout:"" }; _mockPatched[nm]="9999.0.0"; return { app_name:nm, success:true, needs_elevation:false, message:args?.elevated?"Update applied (administrator, mock)":"Update applied (mock)", stdout:"Successfully installed" }; }
     if (cmd === "get_available_updates") return ["Google.Chrome","Mozilla.Firefox","Zoom.Zoom"];
@@ -26,10 +27,34 @@ const invoke = window.__TAURI__?.core?.invoke || window.__TAURI__?.tauri?.invoke
     if (["save_scan_results","save_settings","start_scheduler","clear_all_data"].includes(cmd)) return null;
     if (["load_scan_results","load_settings"].includes(cmd)) return null;
     if (cmd === "load_scan_history")    return [];
-    if (cmd === "check_for_updates")    return { available:false, current_version:"1.0.0" };
+    if (cmd === "check_for_updates")    return { available:false, configured:false, current_version:APP_VERSION };
+    if (cmd === "open_url")             { window.open(args?.url, "_blank", "noopener,noreferrer"); return null; }
     return null;
   });
 const listen = window.__TAURI__?.event?.listen || (() => Promise.resolve(() => {}));
+
+// CVE IDs come from NVD — untrusted external data that we are about to
+// interpolate into a URL and hand to the OS. Only a literal CVE-YYYY-NNNN gets
+// a link; Rust's validate_url() is the second, authoritative check.
+const CVE_ID_RE = /^CVE-\d{4}-\d{4,}$/;
+const nvdUrlFor = id => (CVE_ID_RE.test(id) ? `https://nvd.nist.gov/vuln/detail/${id}` : null);
+
+async function openExternal(url) {
+  if (!url) return;
+  try { await invoke("open_url", { url }); }
+  catch (e) { console.warn("Could not open URL:", e); }
+}
+
+// Escape closes a modal. Registered on the window because the dialog itself
+// may not hold focus when the pointer opened it.
+function useEscapeKey(onClose, active = true) {
+  useEffect(() => {
+    if (!active) return undefined;
+    const onKey = e => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, active]);
+}
 
 // ─── MOCK DATA (browser-only fallback) ───────────────────────────────────────
 const MOCK_APPS = [
@@ -69,7 +94,10 @@ async function callAI(messages) {
 }
 
 async function getAIAnalysis(appName, version, cves, kevIds) {
-  const safeName = String(appName).replace(/[^\w\s.\-()/]/g,"").slice(0,80);
+  // Keep '+' and '#': stripping them turned "Notepad++" into "Notepad" and
+  // "C++" into "C", so the model was asked about a different piece of software
+  // than the one on screen. Neither character is meaningful in a prompt.
+  const safeName = String(appName).replace(/[^\w\s.\-()/+#]/g,"").slice(0,80);
   const safeVer  = String(version).replace(/[^\w.\-]/g,"").slice(0,30);
   const top = cves.slice(0,5).map(c => `${c.id} (CVSS ${c.score}, ${c.severity}${kevIds.includes(c.id)?", CISA KEV":""}): ${c.description.slice(0,100)}`).join("\n");
   const content = `App: ${safeName} v${safeVer}\nCVEs: ${cves.length}${kevIds.length?`\nCISA KEV exposed: ${kevIds.length}`:""}\n\n${top||"None found."}\n\nRespond ONLY with JSON (no fences):\n{"riskSummary":"2-sentence plain-English summary for non-technical user","topThreat":"most dangerous threat in 1 sentence","isActivelyExploited":${kevIds.length>0},"immediateAction":"single most important action now","remediationSteps":["step 1","step 2","step 3"],"workarounds":"temp mitigation if update not possible","urgency":"IMMEDIATE|HIGH|MEDIUM|LOW"}`;
@@ -204,6 +232,32 @@ const ScoreBar = ({ score }) => {
   return <div style={{ display:"flex", alignItems:"center", gap:7 }}><div style={{ flex:1, height:"2px", background:"rgba(15,23,42,0.08)", borderRadius:1, overflow:"hidden" }}><div style={{ width:`${score*10}%`, height:"100%", background:c, borderRadius:1 }}/></div><span style={{ fontFamily:"JetBrains Mono,monospace", fontSize:10, color:c, fontWeight:600, width:24, textAlign:"right" }}>{score.toFixed(1)}</span></div>;
 };
 
+// Inventory placeholder. `loadingApps` was tracked in state but never rendered,
+// so a cold start showed a blank Applications tab with no explanation.
+const SkeletonRows = ({ n = 6 }) => (
+  <div aria-hidden="true">
+    {Array.from({ length: n }, (_, i) => (
+      <div key={i} style={{ background:"rgba(15,23,42,0.025)", border:"1px solid rgba(15,23,42,0.06)", borderRadius:8, marginBottom:5, padding:"10px 14px", display:"flex", alignItems:"center", gap:10, animation:"pg-shimmer 1.4s ease-in-out infinite", animationDelay:`${i*0.09}s` }}>
+        <div style={{ width:28, height:28, borderRadius:7, background:"rgba(15,23,42,0.07)", flexShrink:0 }}/>
+        <div style={{ flex:1 }}>
+          <div style={{ width:`${38 + ((i*13) % 34)}%`, height:9, borderRadius:4, background:"rgba(15,23,42,0.07)" }}/>
+          <div style={{ width:"22%", height:7, borderRadius:4, background:"rgba(15,23,42,0.05)", marginTop:6 }}/>
+        </div>
+        <div style={{ width:54, height:16, borderRadius:4, background:"rgba(15,23,42,0.05)" }}/>
+      </div>
+    ))}
+  </div>
+);
+
+const EmptyState = ({ icon = "search", title, body, action, onAction }) => (
+  <div style={{ textAlign:"center", padding:"46px 24px", border:"1px dashed rgba(15,23,42,0.12)", borderRadius:12, background:"#FFFFFF" }}>
+    <div style={{ width:42, height:42, borderRadius:12, margin:"0 auto 13px", background:"rgba(124,111,247,0.1)", border:"1px solid rgba(124,111,247,0.22)", display:"flex", alignItems:"center", justifyContent:"center", color:"#6D28D9" }}><Icon name={icon} size={20}/></div>
+    <div style={{ fontSize:14, fontWeight:600, color:"#0F172A", marginBottom:5 }}>{title}</div>
+    <p style={{ fontSize:12.5, color:"#64748B", lineHeight:1.65, maxWidth:400, margin:"0 auto" }}>{body}</p>
+    {action && <button type="button" onClick={onAction} style={{ marginTop:15, background:"linear-gradient(135deg,#8b7dff,#6d5ef0)", border:"none", color:"white", boxShadow:"0 4px 14px rgba(109,94,240,0.35)", padding:"8px 18px", borderRadius:7, cursor:"pointer", fontFamily:"inherit", fontWeight:600, fontSize:12 }}>{action}</button>}
+  </div>
+);
+
 const Dots = () => <span style={{ display:"inline-flex", gap:3, alignItems:"center" }}>{[0,1,2].map(i=><span key={i} style={{ width:3, height:3, borderRadius:"50%", background:"#7c6ff7", display:"inline-block", animation:"pg-pulse 1.1s ease-in-out infinite", animationDelay:`${i*0.18}s` }}/>)}</span>;
 
 // ─── AI MODAL ────────────────────────────────────────────────────────────────
@@ -211,29 +265,45 @@ function AIModal({ app, cves, kevSet, onClose }) {
   const [ai, setAi]       = useState(null);
   const [loading, setLoading] = useState(true);
   const kevIds = cves.filter(c=>kevSet.has(c.id)).map(c=>c.id);
+  // The header badge used to be hardcoded to level="NONE", so every app —
+  // including one rated CRITICAL a few pixels to the right — was labelled
+  // "SAFE" in its own risk analysis. Show the app's real worst severity.
+  const worstSev = [...cves].sort((a,b)=>sevOrd(a.severity)-sevOrd(b.severity))[0]?.severity || "NONE";
 
+  useEscapeKey(onClose);
+  // Runs once per opened modal — the modal is remounted for each app.
   useEffect(() => { getAIAnalysis(app.name, app.version||"", cves, kevIds).then(r => { setAi(r); setLoading(false); }); }, []);
 
   const uc = { IMMEDIATE:SEV.CRITICAL.color, HIGH:SEV.HIGH.color, MEDIUM:SEV.MEDIUM.color, LOW:SEV.LOW.color }[ai?.urgency]||"#16A34A";
 
   return (
     <div style={{ position:"fixed", inset:0, background:"rgba(15,23,42,0.4)", zIndex:300, display:"flex", alignItems:"center", justifyContent:"center", padding:20, backdropFilter:"blur(10px)" }} onClick={onClose}>
-      <div style={{ background:"#FFFFFF", border:"1px solid rgba(15,23,42,0.2)", borderRadius:13, width:"100%", maxWidth:490, maxHeight:"88vh", overflow:"auto" }} onClick={e=>e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" aria-label={`AI security analysis for ${app.name}`}
+        style={{ background:"#FFFFFF", border:"1px solid rgba(15,23,42,0.2)", borderRadius:13, width:"100%", maxWidth:490, maxHeight:"88vh", overflow:"auto" }} onClick={e=>e.stopPropagation()}>
         <div style={{ padding:"15px 19px", borderBottom:"1px solid rgba(15,23,42,0.1)", display:"flex", justifyContent:"space-between", alignItems:"flex-start" }}>
           <div>
             <div style={{ display:"flex", alignItems:"center", gap:7, marginBottom:4 }}>
-              <Badge level="NONE" small/><span style={{ fontSize:10, fontFamily:"JetBrains Mono,monospace", color:"#6D28D9", background:"rgba(124,111,247,0.12)", border:"1px solid rgba(124,111,247,0.25)", padding:"2px 8px", borderRadius:4, fontWeight:700 }}>✦ AI ANALYSIS</span>
-              {ai && <Badge level={ai.urgency==="IMMEDIATE"?"CRITICAL":ai.urgency||"MEDIUM"}/>}
+              <span title={`Highest CVE severity found for ${app.name}`} style={{ display:"inline-flex" }}><Badge level={worstSev} small/></span>
+              <span style={{ fontSize:10, fontFamily:"JetBrains Mono,monospace", color:"#6D28D9", background:"rgba(124,111,247,0.12)", border:"1px solid rgba(124,111,247,0.25)", padding:"2px 8px", borderRadius:4, fontWeight:700 }}>✦ AI ANALYSIS</span>
+              {ai && (() => {
+                const uCol = { IMMEDIATE:SEV.CRITICAL, HIGH:SEV.HIGH, MEDIUM:SEV.MEDIUM, LOW:SEV.LOW }[ai.urgency] || SEV.MEDIUM;
+                return <span title="How soon this should be dealt with" style={{ background:uCol.bg, color:uCol.color, border:`1px solid ${uCol.border}`, padding:"2px 8px", borderRadius:4, fontSize:9, fontWeight:700, fontFamily:"JetBrains Mono,monospace", letterSpacing:"0.4px", lineHeight:1.5 }}>FIX: {ai.urgency}</span>;
+              })()}
             </div>
             <div style={{ fontSize:14, fontWeight:600, color:"#0F172A" }}>{app.name} <span style={{ color:"#64748B", fontWeight:400, fontSize:11, fontFamily:"JetBrains Mono,monospace" }}>v{app.version}</span></div>
           </div>
-          <button onClick={onClose} style={{ background:"none", border:"none", color:"#64748B", cursor:"pointer", fontSize:18, lineHeight:1, padding:"0 4px" }} onMouseEnter={e=>e.target.style.color="#0F172A"} onMouseLeave={e=>e.target.style.color="#64748B"}>×</button>
+          <button type="button" onClick={onClose} aria-label="Close analysis" style={{ background:"none", border:"none", color:"#64748B", cursor:"pointer", fontSize:18, lineHeight:1, padding:"0 4px" }} onMouseEnter={e=>e.target.style.color="#0F172A"} onMouseLeave={e=>e.target.style.color="#64748B"}>×</button>
         </div>
         <div style={{ padding:"15px 19px", display:"flex", flexDirection:"column", gap:10 }}>
           {loading ? (
             <div style={{ textAlign:"center", padding:"42px 0" }}><Dots/><div style={{ color:"#64748B", fontFamily:"JetBrains Mono,monospace", fontSize:12, marginTop:11 }}>Analyzing {cves.length} CVEs with Claude AI…</div></div>
           ) : !ai ? (
-            <div style={{ color:"#64748B", fontFamily:"JetBrains Mono,monospace", fontSize:12, textAlign:"center", padding:28 }}>AI analysis unavailable — check your proxy connection.</div>
+            <div style={{ color:"#64748B", fontSize:12.5, textAlign:"center", padding:"26px 10px", lineHeight:1.7 }}>
+              <div style={{ fontFamily:"JetBrains Mono,monospace", color:"#CA8A04", marginBottom:6 }}>AI analysis unavailable</div>
+              {AI_ENABLED
+                ? "The proxy didn't respond. Everything else on this page — CVE list, CVSS scores and KEV status — is unaffected."
+                : "This build has no AI proxy configured (VITE_PROXY_URL / VITE_APP_TOKEN), so remediation write-ups are turned off. CVE scanning is unaffected."}
+            </div>
           ) : (
             <>
               <div style={{ background:`${uc}0d`, border:`1px solid ${uc}33`, borderRadius:9, padding:"11px 13px" }}>
@@ -242,7 +312,7 @@ function AIModal({ app, cves, kevSet, onClose }) {
               </div>
               {kevIds.length>0 && <div style={{ background:"rgba(220,38,38,0.07)", border:"1px solid rgba(220,38,38,0.22)", borderRadius:9, padding:"11px 13px", display:"flex", gap:9 }}>
                 <span style={{ fontSize:16, flexShrink:0 }}>⚠️</span>
-                <div><div style={{ color:"#DC2626", fontSize:9, fontFamily:"JetBrains Mono,monospace", letterSpacing:1.5, marginBottom:4, textTransform:"uppercase" }}>CISA KEV — Exploited Right Now</div><p style={{ color:"#475569", fontSize:12, margin:0, lineHeight:1.6 }}>{kevIds.length} vulnerabilit{kevIds.length===1?"y":"ies"} in {app.name} are confirmed in active use by real attackers.</p></div>
+                <div><div style={{ color:"#DC2626", fontSize:9, fontFamily:"JetBrains Mono,monospace", letterSpacing:1.5, marginBottom:4, textTransform:"uppercase" }}>CISA KEV — Exploited Right Now</div><p style={{ color:"#475569", fontSize:12, margin:0, lineHeight:1.6 }}>{kevIds.length} vulnerabilit{kevIds.length===1?"y":"ies"} in {app.name} {kevIds.length===1?"is":"are"} confirmed in active use by real attackers.</p></div>
               </div>}
               <div style={{ background:"rgba(22,163,74,0.08)", border:"1px solid rgba(22,163,74,0.18)", borderRadius:9, padding:"11px 13px" }}>
                 <div style={{ color:"#16A34A", fontSize:9, fontFamily:"JetBrains Mono,monospace", letterSpacing:1.5, marginBottom:5, textTransform:"uppercase" }}>Do This Now</div>
@@ -271,11 +341,14 @@ const PATCH_STATUS = {
 };
 function PatchAllModal({ state, onClose, onRetry }) {
   const { items, running, summary } = state;
+  // Escape must not abandon a run that is mid-flight.
+  useEscapeKey(onClose, !running);
   const done = items.filter(i => i.status==="done" || i.status==="failed" || i.status==="needs_admin").length;
   const pct = Math.round((done/items.length)*100);
   return (
     <div style={{ position:"fixed", inset:0, background:"rgba(15,23,42,0.4)", zIndex:300, display:"flex", alignItems:"center", justifyContent:"center", padding:20, backdropFilter:"blur(10px)" }} onClick={running?undefined:onClose}>
-      <div style={{ background:"#FFFFFF", border:"1px solid rgba(15,23,42,0.12)", borderRadius:13, width:"100%", maxWidth:480, maxHeight:"86vh", display:"flex", flexDirection:"column" }} onClick={e=>e.stopPropagation()}>
+      <div role="dialog" aria-modal="true" aria-label="Patch all applications"
+        style={{ background:"#FFFFFF", border:"1px solid rgba(15,23,42,0.12)", borderRadius:13, width:"100%", maxWidth:480, maxHeight:"86vh", display:"flex", flexDirection:"column" }} onClick={e=>e.stopPropagation()}>
         <div style={{ padding:"15px 19px", borderBottom:"1px solid rgba(15,23,42,0.08)", display:"flex", justifyContent:"space-between", alignItems:"center" }}>
           <div style={{ display:"flex", alignItems:"center", gap:10 }}>
             <div style={{ width:30, height:30, borderRadius:8, background:"rgba(124,111,247,0.15)", border:"1px solid rgba(124,111,247,0.3)", display:"flex", alignItems:"center", justifyContent:"center", color:"#6D28D9" }}><Icon name="download" size={16}/></div>
@@ -284,11 +357,13 @@ function PatchAllModal({ state, onClose, onRetry }) {
               <div style={{ fontSize:11, color:"#64748B", fontFamily:"JetBrains Mono,monospace" }}>{running ? `Updating ${done+1} of ${items.length}…` : `${done} of ${items.length} processed`}</div>
             </div>
           </div>
-          <button onClick={onClose} disabled={running} aria-label="Close" style={{ background:"none", border:"none", color:running?"#CBD5E1":"#64748B", cursor:running?"not-allowed":"pointer", fontSize:18, lineHeight:1, padding:"0 4px" }}>×</button>
+          <button type="button" onClick={onClose} disabled={running} aria-label="Close" style={{ background:"none", border:"none", color:running?"#CBD5E1":"#64748B", cursor:running?"not-allowed":"pointer", fontSize:18, lineHeight:1, padding:"0 4px" }}>×</button>
         </div>
         <div style={{ padding:"13px 19px 4px" }}>
-          <div style={{ height:5, background:"rgba(15,23,42,0.06)", borderRadius:3, overflow:"hidden" }}>
-            <div style={{ height:"100%", width:`${pct}%`, background:"linear-gradient(90deg,#7c6ff7,#6d5ef0)", borderRadius:3, transition:"width 0.3s ease" }}/>
+          <div role="progressbar" aria-valuemin={0} aria-valuemax={items.length} aria-valuenow={done}
+            aria-label={`${done} of ${items.length} applications processed`}
+            style={{ height:5, background:"rgba(15,23,42,0.06)", borderRadius:3, overflow:"hidden" }}>
+            <div style={{ height:"100%", width:`${pct}%`, background:"linear-gradient(90deg,#8b7dff,#6d5ef0)", borderRadius:3, transition:"width 0.3s ease" }}/>
           </div>
         </div>
         <div style={{ padding:"10px 19px 6px", overflowY:"auto", display:"flex", flexDirection:"column", gap:4 }}>
@@ -317,8 +392,8 @@ function PatchAllModal({ state, onClose, onRetry }) {
             ? <span style={{ fontSize:11, color:"#64748B", fontFamily:"JetBrains Mono,monospace" }}>Patching sequentially — please wait…</span>
             : <span style={{ fontSize:12, fontFamily:"JetBrains Mono,monospace", color:"#475569" }}><span style={{ color:"#16A34A", fontWeight:700 }}>{summary?.ok||0} updated</span>{summary?.needsAdmin?<span style={{ color:"#CA8A04" }}> · {summary.needsAdmin} need admin</span>:null}{summary?.fail?<span style={{ color:"#DC2626" }}> · {summary.fail} failed</span>:null}</span>}
           <div style={{ display:"flex", gap:8 }}>
-            {!running && summary?.needsAdmin>0 && <button onClick={onRetry} title="Re-run the apps that need administrator access — you'll be asked to approve" style={{ display:"flex", alignItems:"center", gap:6, background:"linear-gradient(135deg,#eab308,#ca8a04)", border:"none", color:"white", boxShadow:"0 4px 14px rgba(202,138,4,0.3)", padding:"7px 14px", borderRadius:7, cursor:"pointer", fontFamily:"inherit", fontWeight:600, fontSize:12 }}><Icon name="shieldalert" size={13}/>Retry {summary.needsAdmin} as admin ↗</button>}
-            <button onClick={onClose} disabled={running} style={{ background:running?"rgba(15,23,42,0.05)":"linear-gradient(135deg,#8b7dff,#6d5ef0)", border:"none", color:running?"#94A3B8":"white", boxShadow:running?"none":"0 4px 14px rgba(109,94,240,0.35)", padding:"7px 18px", borderRadius:7, cursor:running?"not-allowed":"pointer", fontFamily:"inherit", fontWeight:600, fontSize:12 }}>{running?"Working…":"Done"}</button>
+            {!running && summary?.needsAdmin>0 && <button type="button" onClick={onRetry} title="Re-run the apps that need administrator access — you'll be asked to approve" style={{ display:"flex", alignItems:"center", gap:6, background:"linear-gradient(135deg,#eab308,#ca8a04)", border:"none", color:"white", boxShadow:"0 4px 14px rgba(202,138,4,0.3)", padding:"7px 14px", borderRadius:7, cursor:"pointer", fontFamily:"inherit", fontWeight:600, fontSize:12 }}><Icon name="shieldalert" size={13}/>Retry {summary.needsAdmin} as admin ↗</button>}
+            <button type="button" onClick={onClose} disabled={running} style={{ background:running?"rgba(15,23,42,0.05)":"linear-gradient(135deg,#8b7dff,#6d5ef0)", border:"none", color:running?"#94A3B8":"white", boxShadow:running?"none":"0 4px 14px rgba(109,94,240,0.35)", padding:"7px 18px", borderRadius:7, cursor:running?"not-allowed":"pointer", fontFamily:"inherit", fontWeight:600, fontSize:12 }}>{running?"Working…":"Done"}</button>
           </div>
         </div>
       </div>
@@ -334,7 +409,10 @@ function AppRow({ app, cveResult, scanning, patching, needsAdmin, onScan, onPatc
   const worst = [...cves].sort((a,b)=>sevOrd(a.severity)-sevOrd(b.severity))[0];
   const sev = worst ? worst.severity : cveResult ? "NONE" : null;
   const kevC = cves.filter(c=>kevSet.has(c.id)).length;
-  const hasUpdate = availableUpdates.some(id => app.winget_id && id.toLowerCase().includes(app.winget_id.split(".").pop()?.toLowerCase()||""));
+  // Compare whole package IDs. The previous version matched on the last dotted
+  // segment, so "Adobe.Acrobat.Reader.64-bit" reduced to "64-bit" and lit up the
+  // "UPDATE AVAIL" badge for every 64-bit package winget listed.
+  const hasUpdate = !!app.winget_id && availableUpdates.some(id => String(id).toLowerCase() === app.winget_id.toLowerCase());
   const borderColor = sev && sev!=="NONE" ? SEV[sev].color+"44" : "rgba(15,23,42,0.1)";
 
   return (
@@ -350,12 +428,21 @@ function AppRow({ app, cveResult, scanning, patching, needsAdmin, onScan, onPatc
           <div style={{ fontSize:10, color:"#64748B", fontFamily:"JetBrains Mono,monospace", marginTop:1 }}>v{app.version} · {(app.publisher||"").split(" ").slice(0,2).join(" ")}</div>
         </div>
         <div style={{ display:"flex", alignItems:"center", gap:6, flexShrink:0 }}>
-          {cveResult && <><Badge level={sev}/><span style={{ fontSize:10, fontFamily:"JetBrains Mono,monospace", color:"#64748B", minWidth:13, textAlign:"center" }}>{cves.length}</span><button onClick={()=>setExpanded(e=>!e)} style={{ background:"rgba(15,23,42,0.04)", border:"1px solid rgba(15,23,42,0.08)", color:"#64748B", width:21, height:21, borderRadius:5, cursor:"pointer", fontSize:9, display:"flex", alignItems:"center", justifyContent:"center" }}>{expanded?"▲":"▼"}</button></>}
-          {cveResult && cves.length>0 && <button onClick={()=>onAI(app,cves)} style={{ background:"rgba(124,111,247,0.1)", border:"1px solid rgba(124,111,247,0.3)", color:"#6D28D9", padding:"4px 8px", borderRadius:5, cursor:"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace" }}>AI ✦</button>}
+          {cveResult && <><Badge level={sev}/><span style={{ fontSize:10, fontFamily:"JetBrains Mono,monospace", color:"#64748B", minWidth:13, textAlign:"center" }}>{cves.length}</span><button type="button" onClick={()=>setExpanded(e=>!e)} aria-expanded={expanded} aria-label={`${expanded?"Hide":"Show"} vulnerability details for ${app.name}`} style={{ background:"rgba(15,23,42,0.04)", border:"1px solid rgba(15,23,42,0.08)", color:"#64748B", width:21, height:21, borderRadius:5, cursor:"pointer", fontSize:9, display:"flex", alignItems:"center", justifyContent:"center" }}>{expanded?"▲":"▼"}</button></>}
+          {cveResult && cves.length>0 && <button type="button" onClick={()=>onAI(app,cves)} aria-label={`AI remediation analysis for ${app.name}`} style={{ background:"rgba(124,111,247,0.1)", border:"1px solid rgba(124,111,247,0.3)", color:"#6D28D9", padding:"4px 8px", borderRadius:5, cursor:"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace" }}>AI ✦</button>}
           {cveResult && cves.length>0 && app.winget_id && (needsAdmin
-            ? <button onClick={()=>onPatch(app,true)} disabled={patching} title="This app needs administrator access — you'll be asked to approve it" style={{ background:"rgba(202,138,4,0.12)", border:"1px solid rgba(202,138,4,0.4)", color:"#CA8A04", padding:"4px 9px", borderRadius:5, cursor:patching?"not-allowed":"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace", opacity:patching?0.6:1, whiteSpace:"nowrap" }}>{patching?<Dots/>:"Retry as admin ↗"}</button>
-            : <button onClick={()=>onPatch(app,false)} disabled={patching} style={{ background:"rgba(22,163,74,0.1)", border:"1px solid rgba(22,163,74,0.26)", color:"#16A34A", padding:"4px 9px", borderRadius:5, cursor:patching?"not-allowed":"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace", opacity:patching?0.6:1 }}>{patching?<Dots/>:"Patch"}</button>)}
-          {!cveResult && !scanning && <button onClick={()=>onScan(app)} style={{ background:"rgba(124,111,247,0.1)", border:"1px solid rgba(124,111,247,0.3)", color:"#6D28D9", padding:"4px 11px", borderRadius:6, cursor:"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace" }}>Scan</button>}
+            ? <button type="button" onClick={()=>onPatch(app,true)} disabled={patching} title="This app needs administrator access — you'll be asked to approve it" style={{ background:"rgba(202,138,4,0.12)", border:"1px solid rgba(202,138,4,0.4)", color:"#CA8A04", padding:"4px 9px", borderRadius:5, cursor:patching?"not-allowed":"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace", opacity:patching?0.6:1, whiteSpace:"nowrap" }}>{patching?<Dots/>:"Retry as admin ↗"}</button>
+            : <button type="button" onClick={()=>onPatch(app,false)} disabled={patching} style={{ background:"rgba(22,163,74,0.1)", border:"1px solid rgba(22,163,74,0.26)", color:"#16A34A", padding:"4px 9px", borderRadius:5, cursor:patching?"not-allowed":"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace", opacity:patching?0.6:1 }}>{patching?<Dots/>:"Patch"}</button>)}
+          {/* An app with findings but no package mapping used to show nothing at
+              all here — the worst case being a KEV-flagged app that silently
+              offered no action. Say why, and what to do instead. */}
+          {cveResult && cves.length>0 && !app.winget_id && (
+            <span title={`PatchGuard has no winget/Homebrew package mapping for “${app.name}”, so it can't update this one for you. Update it from inside the app, or from the publisher's website.`}
+              style={{ display:"inline-flex", alignItems:"center", gap:4, background:"rgba(15,23,42,0.04)", border:"1px dashed rgba(15,23,42,0.18)", color:"#64748B", padding:"3px 8px", borderRadius:5, fontSize:9.5, fontWeight:700, fontFamily:"JetBrains Mono,monospace", whiteSpace:"nowrap", cursor:"help" }}>
+              <Icon name="info" size={11}/>Update manually
+            </span>
+          )}
+          {!cveResult && !scanning && <button type="button" onClick={()=>onScan(app)} aria-label={`Scan ${app.name} for vulnerabilities`} style={{ background:"rgba(124,111,247,0.1)", border:"1px solid rgba(124,111,247,0.3)", color:"#6D28D9", padding:"4px 11px", borderRadius:6, cursor:"pointer", fontSize:10, fontWeight:700, fontFamily:"JetBrains Mono,monospace" }}>Scan</button>}
           {scanning && <Dots/>}
         </div>
       </div>
@@ -371,6 +458,9 @@ function AppRow({ app, cveResult, scanning, patching, needsAdmin, onScan, onPatc
                 {cve.versionMatch==="affected" && <span title={`Confirmed to affect v${app.version}`} style={{ background:"rgba(220,38,38,0.12)", color:"#DC2626", fontSize:8, padding:"1px 5px", borderRadius:3, fontFamily:"JetBrains Mono,monospace", fontWeight:700 }}>v{app.version} AFFECTED</span>}
                 {cve.versionMatch==="unknown" && <span title="NVD didn't specify affected versions — may not apply to your install" style={{ background:"rgba(100,116,139,0.14)", color:"#64748B", fontSize:8, padding:"1px 5px", borderRadius:3, fontFamily:"JetBrains Mono,monospace", fontWeight:700 }}>VER?</span>}
                 <span style={{ marginLeft:"auto", fontSize:10, fontFamily:"JetBrains Mono,monospace", color:"#64748B" }}>{cve.published}</span>
+                {nvdUrlFor(cve.id) && <button type="button" onClick={()=>openExternal(nvdUrlFor(cve.id))}
+                  title={`Open ${cve.id} on nvd.nist.gov`} aria-label={`Open ${cve.id} on the NVD website`}
+                  style={{ background:"none", border:"none", padding:"0 2px", cursor:"pointer", color:"#6D28D9", fontSize:9, fontFamily:"JetBrains Mono,monospace", fontWeight:700 }}>NVD ↗</button>}
               </div>
               <ScoreBar score={cve.score}/>
               <p style={{ color:"#475569", fontSize:10, margin:"5px 0 0", lineHeight:1.5, display:"-webkit-box", WebkitLineClamp:2, WebkitBoxOrient:"vertical", overflow:"hidden" }}>{cve.description}</p>
@@ -406,10 +496,22 @@ export default function PatchGuardPro() {
   const [cveSearch,     setCveSearch]     = useState("");
   const [cveSev,        setCveSev]        = useState("ALL");
   const [patchAll,      setPatchAll]      = useState(null);
+  const [restoredAt,   setRestoredAt]   = useState(null);
   const toastId = useRef(0);
   // Settings are read inside long-lived callbacks; a ref avoids stale closures.
   const settingsRef = useRef(null);
   useEffect(() => { settingsRef.current = settings; }, [settings]);
+  // Same reason: committing a history row needs the results as they are *now*,
+  // not as they were when the callback was created.
+  const cveResultsRef = useRef({});
+  useEffect(() => { cveResultsRef.current = cveResults; }, [cveResults]);
+  const installedAppsRef = useRef([]);
+  useEffect(() => { installedAppsRef.current = installedApps; }, [installedApps]);
+  const kevSetRef = useRef(new Set());
+  useEffect(() => { kevSetRef.current = kevSet; }, [kevSet]);
+  // handleScanAll triggers auto-patch, and handlePatchAll is declared after it.
+  // A ref breaks the cycle without hoisting either function out of the tree.
+  const handlePatchAllRef = useRef(null);
 
   // OS notification, gated on the user's Settings toggles. Never throws.
   const osNotify = useCallback(async (kind, title, body) => {
@@ -426,14 +528,57 @@ export default function PatchGuardPro() {
     setTimeout(() => setToasts(t => t.filter(x => x.id !== id)), 3200);
   }, []);
 
+  // Risk score from a result set. Used for the live dashboard reading and for
+  // whatever gets written to disk, so the two can't disagree.
+  const scoreOf = useCallback((results, kev) => {
+    const all = Object.values(results).flatMap(r=>r.cves);
+    const scanned = Object.keys(results).length;
+    if (!scanned) return 0;
+    const crit=all.filter(c=>c.severity==="CRITICAL").length, high=all.filter(c=>c.severity==="HIGH").length,
+          med=all.filter(c=>c.severity==="MEDIUM").length, kevN=all.filter(c=>kev.has(c.id)).length;
+    return Math.min(100, Math.round((crit*22+high*10+med*4+kevN*16)/scanned*2.8));
+  }, []);
+
+  // Append one History row. Reads through refs so it always sees the results as
+  // they stand at the end of the run rather than at callback-creation time.
+  const commitHistory = useCallback(() => {
+    const results = cveResultsRef.current, apps = installedAppsRef.current, kev = kevSetRef.current;
+    if (!Object.keys(results).length || !apps.length) return;
+    saveScanResults(buildScanData({ cveResults:results, installedApps:apps, kevSet:kev, riskScore:scoreOf(results, kev) }), true).catch(()=>{});
+  }, [scoreOf]);
+
   useEffect(() => {
     (async () => {
       const s = await loadSettings();
       setSettings(s);
       invoke("get_system_info").then(setSysInfo).catch(()=>{});
-      fetchKEV().then(({ set, ok }) => { setKevSet(set); setKevOk(ok); setKevLoading(false); });
+      fetchKEV().then(({ set, ok }) => {
+        // A successful load always wins. A failed one must not wipe the KEV
+        // flags restored from the last scan — the topbar badge already says
+        // "KEV unavailable", so keeping the saved flags adds information
+        // without implying the live catalog was checked.
+        setKevSet(prev => (ok || !prev.size ? set : prev));
+        setKevOk(ok); setKevLoading(false);
+      });
       invoke("get_available_updates").then(setAvailUpdates).catch(()=>{});
-      if (s.onboarding_complete) { handleScanApps(); if (s.scan_interval_hours>0) startScheduler(s.scan_interval_hours); }
+      if (s.onboarding_complete) {
+        // Every scan was already being written to disk and then ignored on the
+        // next launch, so a user who scanned yesterday reopened the app to an
+        // empty dashboard reading "0 scanned" and a risk score of 0. Restore it.
+        try {
+          const last = await loadLastScan();
+          const { results, kevIds } = hydrateScanResults(last);
+          if (Object.keys(results).length) {
+            setCveResults(results);
+            setRestoredAt(last.completed_at || last.started_at || null);
+            // KEV flags were persisted with the scan; seed them so the restored
+            // view is not blank while CISA's catalog is still downloading.
+            if (kevIds.length) setKevSet(prev => (prev.size ? prev : new Set(kevIds)));
+          }
+        } catch {}
+        handleScanApps();
+        startScheduler(s.scan_interval_hours);
+      }
     })();
     listen("tray-scan-requested", () => handleScanApps());
     listen("scheduled-scan-due",  () => handleScanAll());
@@ -471,12 +616,22 @@ export default function PatchGuardPro() {
         else if (crit) osNotify("critical", "Critical vulnerability found", `${app.name} has ${crit} critical issue${crit>1?"s":""}. Open PatchGuard to update it.`);
       }
     }
+    // A one-off scan is its own completed run; a batch commits once at the end.
+    if (!batch) setTimeout(commitHistory, 0);
     return { ...res, kev, crit };
-  }, [kevSet, toast, osNotify]);
+  }, [kevSet, toast, osNotify, commitHistory]);
 
   const handleScanAll = useCallback(async () => {
-    const pending = installedApps.filter(a => !cveResults[a.name]);
-    if (!pending.length) return;
+    // Rescan anything unscanned, restored from disk, or older than the CVE
+    // cache window. Without the first two, "Scan All" was a dead button as soon
+    // as a previous scan had been restored at launch.
+    const stale = r => !r || r.restored || !r.scannedAt
+      || (Date.now() - new Date(r.scannedAt).getTime()) > CVE_TTL;
+    const pending = installedApps.filter(a => stale(cveResults[a.name]));
+    if (!pending.length) {
+      toast(installedApps.length ? "✓ Every app is already scanned and current" : "No apps to scan yet", "#16A34A");
+      return;
+    }
     setScanAllProg({ cur:0, total:pending.length });
     let throttled = 0, kevApps = 0, critApps = 0;
     for (let i=0; i<pending.length; i++) {
@@ -487,13 +642,23 @@ export default function PatchGuardPro() {
       setScanAllProg({ cur:i+1, total:pending.length });
     }
     setScanAllProg(null);
+    setRestoredAt(null);
     toast(throttled > 0
       ? `Scan done — ${throttled} app${throttled>1?"s":""} still rate-limited, retry shortly`
-      : `✓ Scan complete — ${installedApps.length} apps checked`, throttled>0?"#CA8A04":"#16A34A");
+      : `✓ Scan complete — ${pending.length} app${pending.length===1?"":"s"} checked`, throttled>0?"#CA8A04":"#16A34A");
     // One summary notification for the whole batch, not one per app.
     if (kevApps)       osNotify("kev", "Actively exploited vulnerabilities", `${kevApps} app${kevApps>1?"s have":" has"} vulnerabilities attackers are using right now. Open PatchGuard to fix ${kevApps>1?"them":"it"}.`);
     else if (critApps) osNotify("critical", "Critical vulnerabilities found", `${critApps} app${critApps>1?"s need":" needs"} a security update. Open PatchGuard to review.`);
-  }, [installedApps, cveResults, handleCVEScan, toast, osNotify]);
+    // One History row for the whole run.
+    commitHistory();
+    // "Auto-patch on scan" was a Settings toggle nothing ever read. It now does
+    // what it says: after a scan finds vulnerable, patchable apps, update them.
+    // Called through a ref because handlePatchAll is declared further down.
+    if (settingsRef.current?.auto_patch) {
+      toast("Auto-patch is on — updating vulnerable apps…", "#6D28D9");
+      await handlePatchAllRef.current?.();
+    }
+  }, [installedApps, cveResults, handleCVEScan, toast, osNotify, commitHistory]);
 
   // After a successful update: re-read the installed version (it changed on disk)
   // and re-check the app's CVEs, so a fixed app stops showing as vulnerable.
@@ -505,10 +670,11 @@ export default function PatchGuardPro() {
     try { const res = await invoke("scan_installed_apps"); if (res?.apps?.length) { apps = res.apps; setInstalledApps(res.apps); } } catch {}
     for (const nm of names) {
       const fresh = apps.find(a => a.name === nm);
-      if (fresh) await handleCVEScan(fresh, true); // quiet — the row updates visually
+      if (fresh) await handleCVEScan(fresh, true, true); // quiet + batched — one history row for the run
     }
     toast(`↻ Re-checked ${names.length} app${names.length>1?"s":""} after updating`, "#16A34A");
-  }, [installedApps, handleCVEScan, toast]);
+    commitHistory();
+  }, [installedApps, handleCVEScan, toast, commitHistory]);
 
   const handlePatch = useCallback(async (app, elevated=false) => {
     setPatching(p => ({ ...p, [app.name]:true }));
@@ -557,6 +723,8 @@ export default function PatchGuardPro() {
     if (done.length) await refreshAfterPatch(done);
   }, [installedApps, cveResults, toast, runPatchQueue, refreshAfterPatch]);
 
+  useEffect(() => { handlePatchAllRef.current = handlePatchAll; }, [handlePatchAll]);
+
   // "Retry as admin" — re-run only the apps that came back needing elevation.
   const handleRetryElevated = useCallback(async () => {
     const targets = (patchAll?.items || []).filter(it => it.status==="needs_admin")
@@ -580,16 +748,16 @@ export default function PatchGuardPro() {
     handleScanApps();
   }, [handleScanApps]);
 
-  // Save after each scan
+  // Keep the on-disk snapshot current after every result change, but do NOT
+  // append to history here — that is one row per completed run (see
+  // commitHistory), not one row per app.
   useEffect(() => {
-    if (!Object.keys(cveResults).length || !installedApps.length) return;
-    const all = Object.values(cveResults).flatMap(r=>r.cves);
-    const crit=all.filter(c=>c.severity==="CRITICAL").length, high=all.filter(c=>c.severity==="HIGH").length,
-          med=all.filter(c=>c.severity==="MEDIUM").length, kev=all.filter(c=>kevSet.has(c.id)).length;
-    const sc = Object.keys(cveResults).length;
-    const risk = Math.min(100, Math.round((crit*22+high*10+med*4+kev*16)/Math.max(sc,1)*2.8));
-    saveScanResults(buildScanData({ cveResults, installedApps, kevSet, riskScore:risk })).catch(()=>{});
-  }, [cveResults]);
+    const entries = Object.values(cveResults);
+    if (!entries.length || !installedApps.length) return;
+    // Nothing new: this is exactly what we just read off disk at startup.
+    if (entries.every(r => r.restored)) return;
+    saveScanResults(buildScanData({ cveResults, installedApps, kevSet, riskScore:scoreOf(cveResults, kevSet) }), false).catch(()=>{});
+  }, [cveResults, installedApps, kevSet, scoreOf]);
 
   // Derived stats
   const allCVEs = Object.values(cveResults).flatMap(r=>r.cves);
@@ -597,9 +765,19 @@ export default function PatchGuardPro() {
   const critC=allCVEs.filter(c=>c.severity==="CRITICAL").length, highC=allCVEs.filter(c=>c.severity==="HIGH").length,
         medC=allCVEs.filter(c=>c.severity==="MEDIUM").length, lowC=allCVEs.filter(c=>c.severity==="LOW").length,
         kevExp=allCVEs.filter(c=>kevSet.has(c.id)).length;
-  const riskScore = scanned===0?0:Math.min(100,Math.round((critC*22+highC*10+medC*4+kevExp*16)/Math.max(scanned,1)*2.8));
-  const riskColor = riskScore>=70?SEV.CRITICAL.color:riskScore>=45?SEV.HIGH.color:riskScore>=20?SEV.MEDIUM.color:"#16A34A";
-  const riskLabel = riskScore>=70?"AT RISK":riskScore>=45?"WARNING":riskScore>=20?"FAIR":"SECURE";
+  const riskScore = scoreOf(cveResults, kevSet);
+  // True while some rows are still the restored snapshot rather than a fresh
+  // lookup — the dashboard says so instead of presenting stale data as current.
+  const showingRestored = !!restoredAt && Object.values(cveResults).some(r => r.restored);
+  // Nothing scanned is NOT the same as nothing found. A green "SECURE 0" on a
+  // device that has never been checked is the most misleading thing this
+  // dashboard could say, and it is the same failure mode as the KEV bug in the
+  // README: an absence of data rendered as an assurance.
+  const unscored = scanned === 0;
+  const riskColor = unscored ? "#64748B"
+    : riskScore>=70?SEV.CRITICAL.color:riskScore>=45?SEV.HIGH.color:riskScore>=20?SEV.MEDIUM.color:"#16A34A";
+  const riskLabel = unscored ? "NOT SCANNED"
+    : riskScore>=70?"AT RISK":riskScore>=45?"WARNING":riskScore>=20?"FAIR":"SECURE";
 
   const filteredApps = installedApps
     .filter(a => !search || a.name.toLowerCase().includes(search.toLowerCase()))
@@ -639,6 +817,8 @@ export default function PatchGuardPro() {
         @keyframes pg-pulse{0%,100%{opacity:.2;transform:scale(.75)}50%{opacity:1;transform:scale(1.2)}}
         @keyframes pg-fadein{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
         @keyframes pg-slidein{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:translateX(0)}}
+        @keyframes pg-shimmer{0%,100%{opacity:.55}50%{opacity:1}}
+        @media (prefers-reduced-motion: reduce){*{animation:none!important;transition:none!important}}
         button{transition:opacity 0.12s,filter 0.12s}button:hover:not(:disabled){filter:brightness(1.15)}
         a{text-decoration:none}
         :focus:not(:focus-visible){outline:none}
@@ -646,7 +826,7 @@ export default function PatchGuardPro() {
       `}</style>
 
       {/* TOASTS */}
-      <div style={{ position:"fixed", top:12, right:12, zIndex:500, display:"flex", flexDirection:"column", gap:5, pointerEvents:"none" }}>
+      <div role="status" aria-live="polite" aria-atomic="false" style={{ position:"fixed", top:12, right:12, zIndex:500, display:"flex", flexDirection:"column", gap:5, pointerEvents:"none" }}>
         {toasts.map(n => <div key={n.id} style={{ background:"#F1F4F9", border:`1px solid ${n.color}44`, borderRadius:7, padding:"7px 12px", fontSize:11, color:n.color, fontFamily:"JetBrains Mono,monospace", fontWeight:500, animation:"pg-slidein 0.18s ease", maxWidth:260, boxShadow:`0 4px 16px ${n.color}18` }}>{n.msg}</div>)}
       </div>
 
@@ -668,10 +848,20 @@ export default function PatchGuardPro() {
               <span className="tip" style={{ position:"absolute", left:44, background:"#F1F4F9", border:"1px solid rgba(15,23,42,0.2)", borderRadius:6, padding:"4px 9px", fontSize:11, fontWeight:500, whiteSpace:"nowrap", color:"#0F172A", opacity:0, transition:"opacity 0.1s", zIndex:99, pointerEvents:"none" }}>{t.tip}</span>
             </button>
           ))}
-          <div style={{ marginTop:"auto", display:"flex", flexDirection:"column", alignItems:"center", gap:4 }}>
-            <div style={{ width:6, height:6, borderRadius:"50%", background:"#16A34A", boxShadow:"0 0 5px rgba(22,163,74,0.5)" }}/>
-            <span style={{ fontSize:8, fontFamily:"JetBrains Mono,monospace", color:"#64748B", writingMode:"vertical-rl", transform:"rotate(180deg)", letterSpacing:1 }}>LIVE</span>
-          </div>
+          {/* Was a permanently-green "LIVE" lamp that tracked nothing. It now
+              reflects whether the threat feeds actually loaded, so it can't
+              reassure the user about a state the app never checked. */}
+          {(() => {
+            const feed = kevLoading ? { c:"#64748B", t:"SYNC",     tip:"Loading CISA's actively-exploited catalog…" }
+                       : kevOk      ? { c:"#16A34A", t:"LIVE",     tip:`Threat feeds live — ${kevSet.size.toLocaleString()} KEV entries loaded` }
+                                    : { c:"#CA8A04", t:"DEGRADED", tip:"CISA KEV catalog unavailable — apps can't be checked against the actively-exploited list" };
+            return (
+              <div title={feed.tip} style={{ marginTop:"auto", display:"flex", flexDirection:"column", alignItems:"center", gap:4 }}>
+                <div style={{ width:6, height:6, borderRadius:"50%", background:feed.c, boxShadow:`0 0 5px ${feed.c}88` }}/>
+                <span style={{ fontSize:8, fontFamily:"JetBrains Mono,monospace", color:feed.c, writingMode:"vertical-rl", transform:"rotate(180deg)", letterSpacing:1 }}>{feed.t}</span>
+              </div>
+            );
+          })()}
         </div>
 
         {/* MAIN */}
@@ -683,14 +873,19 @@ export default function PatchGuardPro() {
               <div style={{ width:1, height:26, background:"rgba(15,23,42,0.12)" }}/>
               <div>
                 <div style={{ fontSize:13, fontWeight:600, color:"#0F172A" }}>{{dashboard:"Dashboard",apps:"Applications",cves:"CVE Explorer",history:"Scan History",intel:"Threat Intel",help:"Help",settings:"Settings"}[tab]}</div>
-                <div style={{ fontSize:11, color:"#64748B", fontFamily:"JetBrains Mono,monospace" }}>{sysInfo?`${sysInfo.hostname} · ${sysInfo.os}`:"MY-PC · windows"} · {installedApps.length} apps</div>
+                {/* Deliberately no hostname or username here: "Alex-MacBook-Pro"
+                    identifies the owner in every screenshot and support ticket,
+                    and nothing in the product needed it. */}
+                <div style={{ fontSize:11, color:"#64748B", fontFamily:"JetBrains Mono,monospace" }}>
+                  {sysInfo ? `${sysInfo.os_version} · ${sysInfo.arch}` : "Detecting system…"} · {installedApps.length} app{installedApps.length===1?"":"s"}
+                </div>
               </div>
             </div>
             {critC>0 && <div style={{ display:"flex", alignItems:"center", gap:5, padding:"3px 9px", borderRadius:20, background:"rgba(220,38,38,0.12)", border:"1px solid rgba(220,38,38,0.28)", fontSize:10, fontWeight:500, fontFamily:"JetBrains Mono,monospace", color:"#DC2626", marginLeft:8 }}><span style={{ width:5, height:5, borderRadius:"50%", background:"currentColor", display:"inline-block" }}/>{critC} critical</div>}
             <div style={{ marginLeft:"auto", display:"flex", gap:8, alignItems:"center" }}>
               <div title={!kevLoading && !kevOk ? "Couldn't load CISA's actively-exploited list — apps can't be checked against it right now" : undefined} style={{ display:"flex", alignItems:"center", gap:5, padding:"3px 9px", borderRadius:20, background:(!kevLoading&&!kevOk)?"rgba(202,138,4,0.12)":"rgba(22,163,74,0.1)", border:`1px solid ${(!kevLoading&&!kevOk)?"rgba(202,138,4,0.35)":"rgba(22,163,74,0.2)"}`, fontSize:10, fontFamily:"JetBrains Mono,monospace", color:(!kevLoading&&!kevOk)?"#CA8A04":"#16A34A" }}><span style={{ width:5, height:5, borderRadius:"50%", background:"currentColor", display:"inline-block" }}/>{kevLoading?"Loading…":kevOk?`KEV ${kevSet.size.toLocaleString()}`:"KEV unavailable"}<InfoTip term="KEV" size={12} onLearnMore={()=>setTab("help")}/></div>
-              <button onClick={handleScanAll} disabled={!!scanAllProg} style={{ padding:"5px 12px", borderRadius:6, border:"1px solid rgba(15,23,42,0.2)", background:"transparent", color:"#475569", fontFamily:"'Nunito Sans',system-ui,sans-serif", fontSize:11, fontWeight:500, cursor:"pointer", opacity:scanAllProg?0.5:1 }}>⟳ Scan All</button>
-              <button onClick={handlePatchAll} disabled={patchableCount===0 || patchAll?.running} title={patchableCount===0?"Scan apps first to find patchable updates":`Patch ${patchableCount} app${patchableCount===1?"":"s"}`} style={{ display:"flex", alignItems:"center", gap:6, padding:"5px 12px", borderRadius:6, border:"none", background:patchableCount===0?"rgba(15,23,42,0.05)":"linear-gradient(135deg,#8b7dff,#6d5ef0)", boxShadow:patchableCount===0?"none":"0 4px 14px rgba(109,94,240,0.35)", color:patchableCount===0?"#94A3B8":"white", fontFamily:"'Nunito Sans',system-ui,sans-serif", fontSize:11, fontWeight:600, cursor:patchableCount===0?"not-allowed":"pointer" }}><Icon name="download" size={13}/>Patch All{patchableCount>0?` · ${patchableCount}`:""}</button>
+              <button type="button" onClick={handleScanAll} disabled={!!scanAllProg} style={{ padding:"5px 12px", borderRadius:6, border:"1px solid rgba(15,23,42,0.2)", background:"transparent", color:"#475569", fontFamily:"'Nunito Sans',system-ui,sans-serif", fontSize:11, fontWeight:500, cursor:"pointer", opacity:scanAllProg?0.5:1 }}>⟳ Scan All</button>
+              <button type="button" onClick={handlePatchAll} disabled={patchableCount===0 || patchAll?.running} title={patchableCount===0?"Scan apps first to find patchable updates":`Patch ${patchableCount} app${patchableCount===1?"":"s"}`} style={{ display:"flex", alignItems:"center", gap:6, padding:"5px 12px", borderRadius:6, border:"none", background:patchableCount===0?"rgba(15,23,42,0.05)":"linear-gradient(135deg,#8b7dff,#6d5ef0)", boxShadow:patchableCount===0?"none":"0 4px 14px rgba(109,94,240,0.35)", color:patchableCount===0?"#94A3B8":"white", fontFamily:"'Nunito Sans',system-ui,sans-serif", fontSize:11, fontWeight:600, cursor:patchableCount===0?"not-allowed":"pointer" }}><Icon name="download" size={13}/>Patch All{patchableCount>0?` · ${patchableCount}`:""}</button>
             </div>
           </div>
 
@@ -700,21 +895,38 @@ export default function PatchGuardPro() {
             {/* ── DASHBOARD ── */}
             {tab==="dashboard" && (
               <div style={{ animation:"pg-fadein 0.25s ease" }}>
+                {showingRestored && (
+                  <div style={{ display:"flex", alignItems:"center", gap:11, background:"#FFFFFF", border:"1px solid rgba(124,111,247,0.3)", borderRadius:10, padding:"11px 14px", marginBottom:12 }}>
+                    <span style={{ color:"#6D28D9", display:"flex", flexShrink:0 }}><Icon name="clock" size={17}/></span>
+                    <div style={{ flex:1, minWidth:0 }}>
+                      <div style={{ fontSize:12.5, color:"#0F172A", fontWeight:600 }}>Showing your last saved scan</div>
+                      <div style={{ fontSize:11, color:"#64748B", marginTop:1 }}>
+                        From {new Date(restoredAt).toLocaleString("en-US",{ month:"short", day:"numeric", hour:"numeric", minute:"2-digit" })} — new vulnerabilities are published daily, so run a scan to bring this up to date.
+                      </div>
+                    </div>
+                    <button type="button" onClick={handleScanAll} disabled={!!scanAllProg} style={{ flexShrink:0, background:"rgba(124,111,247,0.12)", border:"1px solid rgba(124,111,247,0.35)", color:"#6D28D9", padding:"6px 13px", borderRadius:7, cursor:scanAllProg?"not-allowed":"pointer", fontFamily:"inherit", fontWeight:600, fontSize:11.5, opacity:scanAllProg?0.55:1 }}>Rescan</button>
+                  </div>
+                )}
                 <div style={{ display:"grid", gridTemplateColumns:"240px 1fr", gap:12, marginBottom:12 }}>
                   <div style={{ background:"#FFFFFF", border:`1px solid ${riskScore>40?riskColor+"2a":"rgba(15,23,42,0.1)"}`, borderRadius:10, padding:"18px 20px", display:"flex", flexDirection:"column", alignItems:"center", gap:8 }}>
                     <div style={{ fontSize:9, fontFamily:"JetBrains Mono,monospace", color:"#64748B", letterSpacing:2, textTransform:"uppercase", alignSelf:"flex-start", display:"flex", alignItems:"center", gap:5 }}>System Risk<InfoTip term="RISK" onLearnMore={()=>setTab("help")}/></div>
-                    <svg width={106} height={106} viewBox="0 0 106 106" role="img" aria-label={`Risk score ${riskScore} out of 100`}>
+                    <svg width={106} height={106} viewBox="0 0 106 106" role="img"
+                      aria-label={unscored ? "No apps scanned yet — no risk score available" : `Risk score ${riskScore} out of 100, ${riskLabel}`}>
                       <circle cx={53} cy={53} r={r} fill="none" stroke="rgba(15,23,42,0.06)" strokeWidth={8}/>
                       <circle cx={53} cy={53} r={r} fill="none" stroke={riskColor} strokeWidth={8}
                         strokeDasharray={circ} strokeDashoffset={circ*(1-riskScore/100)}
                         strokeLinecap="round" transform="rotate(-90 53 53)"
                         style={{ filter:`drop-shadow(0 0 5px ${riskColor}55)` }}/>
-                      <text x={53} y={49} textAnchor="middle" fill="#0F172A" fontSize={22} fontWeight={600} fontFamily="JetBrains Mono,monospace">{riskScore}</text>
+                      <text x={53} y={49} textAnchor="middle" fill={unscored?"#94A3B8":"#0F172A"} fontSize={22} fontWeight={600} fontFamily="JetBrains Mono,monospace">{unscored?"–":riskScore}</text>
                       <text x={53} y={63} textAnchor="middle" fill={riskColor} fontSize={7} fontWeight={600} fontFamily="JetBrains Mono,monospace" letterSpacing={1.5}>{riskLabel}</text>
                       <text x={53} y={75} textAnchor="middle" fill="rgba(15,23,42,0.28)" fontSize={7} fontFamily="JetBrains Mono,monospace">{scanned}/{installedApps.length} scanned</text>
                     </svg>
                     <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:6, width:"100%" }}>
-                      {[{l:"Total CVEs",v:allCVEs.length,c:"#6D28D9",tip:"CVE"},{l:"KEV",v:kevExp,c:kevExp?"#DC2626":"#16A34A",tip:"KEV"}].map(s=><div key={s.l} style={{ background:"#F1F4F9",borderRadius:7,padding:"7px 9px" }}><div style={{ fontSize:8,fontFamily:"JetBrains Mono,monospace",color:"#64748B",letterSpacing:1,textTransform:"uppercase",display:"flex",alignItems:"center",gap:4 }}>{s.l}{s.tip&&<InfoTip term={s.tip} size={11} onLearnMore={()=>setTab("help")}/>}</div><div style={{ fontSize:19,fontWeight:600,fontFamily:"JetBrains Mono,monospace",color:s.c }}>{s.v}</div></div>)}
+                      {[{l:"Total CVEs",v:unscored?"–":allCVEs.length,c:unscored?"#94A3B8":"#6D28D9",tip:"CVE",
+                         title:unscored?"No apps scanned yet":`${allCVEs.length} findings across ${scanned} scanned app${scanned===1?"":"s"}`},
+                        {l:"KEV",v:unscored||!kevOk?"–":kevExp,c:unscored||!kevOk?"#94A3B8":kevExp?"#DC2626":"#16A34A",tip:"KEV",
+                         title:unscored?"No apps scanned yet":!kevOk?"CISA's actively-exploited catalog couldn't be loaded, so this can't be counted — it is unknown, not zero":`${kevExp} finding${kevExp===1?"":"s"} on CISA's actively-exploited list`}
+                       ].map(s=><div key={s.l} title={s.title} style={{ background:"#F1F4F9",borderRadius:7,padding:"7px 9px" }}><div style={{ fontSize:8,fontFamily:"JetBrains Mono,monospace",color:"#64748B",letterSpacing:1,textTransform:"uppercase",display:"flex",alignItems:"center",gap:4 }}>{s.l}{s.tip&&<InfoTip term={s.tip} size={11} onLearnMore={()=>setTab("help")}/>}</div><div style={{ fontSize:19,fontWeight:600,fontFamily:"JetBrains Mono,monospace",color:s.c }}>{s.v}</div></div>)}
                     </div>
                   </div>
                   <div style={{ display:"grid", gridTemplateColumns:"repeat(4,1fr)", gridTemplateRows:"1fr 1fr", gap:8 }}>
@@ -726,6 +938,13 @@ export default function PatchGuardPro() {
                     ))}
                   </div>
                 </div>
+                {unscored && !scanAllProg && installedApps.length>0 && (
+                  <div style={{ marginBottom:12 }}>
+                    <EmptyState icon="search" title="Nothing has been scanned yet"
+                      body={`PatchGuard found ${installedApps.length} installed app${installedApps.length===1?"":"s"} but hasn't checked any of them against NVD and CISA KEV. Until it does, this dashboard can't tell you whether you're safe — only that it doesn't know.`}
+                      action="Run the first scan" onAction={handleScanAll}/>
+                  </div>
+                )}
                 {topVulnApps.length>0 && (
                   <div style={{ background:"#FFFFFF",border:"1px solid rgba(15,23,42,0.1)",borderRadius:10,padding:"13px 15px",marginBottom:12 }}>
                     <div style={{ fontSize:9,fontFamily:"JetBrains Mono,monospace",color:"#64748B",letterSpacing:2,textTransform:"uppercase",marginBottom:10 }}>Most Vulnerable</div>
@@ -742,9 +961,9 @@ export default function PatchGuardPro() {
                   </div>
                 )}
                 <div style={{ display:"flex",gap:8 }}>
-                  <button onClick={handleScanAll} disabled={!!scanAllProg} style={{ background:"linear-gradient(135deg,#8b7dff,#6d5ef0)",border:"none",color:"white",boxShadow:"0 4px 14px rgba(109,94,240,0.35)",padding:"9px 20px",borderRadius:7,cursor:scanAllProg?"not-allowed":"pointer",fontFamily:"inherit",fontWeight:600,fontSize:12,opacity:scanAllProg?0.6:1 }}>{scanAllProg?`Scanning ${scanAllProg.cur}/${scanAllProg.total}…`:"⟳  Full Scan"}</button>
-                  <button onClick={()=>setTab("apps")} style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.1)",color:"#475569",padding:"9px 16px",borderRadius:7,cursor:"pointer",fontFamily:"inherit",fontWeight:500,fontSize:12 }}>View All Apps →</button>
-                  {scanAllProg && <div style={{ flex:1,maxWidth:180,background:"rgba(15,23,42,0.05)",borderRadius:2,height:3,overflow:"hidden",alignSelf:"center" }}><div style={{ height:"100%",background:"linear-gradient(90deg,#4f46e5,#7c3aed)",width:`${(scanAllProg.cur/scanAllProg.total)*100}%`,transition:"width 0.3s ease" }}/></div>}
+                  <button type="button" onClick={handleScanAll} disabled={!!scanAllProg} style={{ background:"linear-gradient(135deg,#8b7dff,#6d5ef0)",border:"none",color:"white",boxShadow:"0 4px 14px rgba(109,94,240,0.35)",padding:"9px 20px",borderRadius:7,cursor:scanAllProg?"not-allowed":"pointer",fontFamily:"inherit",fontWeight:600,fontSize:12,opacity:scanAllProg?0.6:1 }}>{scanAllProg?`Scanning ${scanAllProg.cur}/${scanAllProg.total}…`:"⟳  Full Scan"}</button>
+                  <button type="button" onClick={()=>setTab("apps")} style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.1)",color:"#475569",padding:"9px 16px",borderRadius:7,cursor:"pointer",fontFamily:"inherit",fontWeight:500,fontSize:12 }}>View All Apps →</button>
+                  {scanAllProg && <div style={{ flex:1,maxWidth:180,background:"rgba(15,23,42,0.05)",borderRadius:2,height:3,overflow:"hidden",alignSelf:"center" }}><div style={{ height:"100%",background:"linear-gradient(90deg,#8b7dff,#6d5ef0)",width:`${(scanAllProg.cur/scanAllProg.total)*100}%`,transition:"width 0.3s ease" }}/></div>}
                 </div>
 
                 {/* GET PROTECTED + PROTECTION STATUS */}
@@ -756,7 +975,7 @@ export default function PatchGuardPro() {
                       { icon:"alert",    title:"Review vulnerabilities", desc:"Triage findings by severity in Apps and the CVE Explorer",                status: allCVEs.length>0?`${allCVEs.length} found`:"—",            done:false, onClick:()=>setTab("cves") },
                       { icon:"download", title:"Patch outdated apps",     desc:"One-click winget / brew updates for vulnerable apps",                    status: patchableCount>0?`${patchableCount} ready`:"—",       done:false, onClick: patchableCount>0?handlePatchAll:()=>setTab("apps") },
                     ].map((s,i,arr)=>(
-                      <button key={s.title} onClick={s.onClick} style={{ width:"100%", textAlign:"left", display:"flex", alignItems:"center", gap:12, padding:"11px 6px", background:"none", border:"none", borderBottom:i<arr.length-1?"1px solid rgba(15,23,42,0.06)":"none", cursor:"pointer" }}>
+                      <button type="button" key={s.title} onClick={s.onClick} style={{ width:"100%", textAlign:"left", display:"flex", alignItems:"center", gap:12, padding:"11px 6px", background:"none", border:"none", borderBottom:i<arr.length-1?"1px solid rgba(15,23,42,0.06)":"none", cursor:"pointer" }}>
                         <div style={{ width:34, height:34, borderRadius:9, flexShrink:0, display:"flex", alignItems:"center", justifyContent:"center", background:s.done?"rgba(22,163,74,0.1)":"rgba(124,111,247,0.1)", border:`1px solid ${s.done?"rgba(22,163,74,0.28)":"rgba(124,111,247,0.25)"}`, color:s.done?"#16A34A":"#6D28D9" }}><Icon name={s.done?"check":s.icon} size={17}/></div>
                         <div style={{ flex:1, minWidth:0 }}>
                           <div style={{ fontSize:13, fontWeight:500, color:"#0F172A" }}>{s.title}</div>
@@ -775,7 +994,10 @@ export default function PatchGuardPro() {
                     {[
                       { label:"CISA KEV feed", val:kevLoading?"Loading…":kevOk?`${kevSet.size.toLocaleString()} entries`:"Unavailable", c:kevLoading?"#64748B":kevOk?"#16A34A":"#CA8A04" },
                       { label:"NIST NVD",      val:"Live",                                                       c:"#16A34A" },
-                      { label:"AI remediation",val:"Secure proxy",                                               c:"#16A34A" },
+                      // Don't advertise "Secure proxy" in a build that has no
+                      // proxy configured — the point of this panel is that a
+                      // green row means the control is actually in place.
+                      { label:"AI remediation",val:AI_ENABLED?"Secure proxy":"Not configured",                    c:AI_ENABLED?"#16A34A":"#64748B" },
                       { label:"Updates waiting",val:`${availUpdates.length}`,                                     c:availUpdates.length?"#CA8A04":"#16A34A" },
                     ].map((row,i,arr)=>(
                       <div key={row.label} style={{ display:"flex", alignItems:"center", justifyContent:"space-between", padding:"9px 0", borderBottom:i<arr.length-1?"1px solid rgba(15,23,42,0.06)":"none" }}>
@@ -794,16 +1016,24 @@ export default function PatchGuardPro() {
                 <div style={{ display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:14,gap:10,flexWrap:"wrap" }}>
                   <div><h2 style={{ fontSize:17,fontWeight:600,letterSpacing:"-0.3px" }}>Applications</h2><p style={{ color:"#64748B",fontSize:12,marginTop:2 }}>{installedApps.length} installed · <span style={{ color:"#6D28D9" }}>AI ✦</span> for remediation</p></div>
                   <div style={{ display:"flex",gap:7 }}>
-                    <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search…" style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.1)",color:"#0F172A",padding:"6px 11px",borderRadius:6,fontFamily:"JetBrains Mono,monospace",fontSize:11,width:160 }}/>
-                    <select value={sortBy} onChange={e=>setSortBy(e.target.value)} style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.1)",color:"#475569",padding:"6px 10px",borderRadius:6,fontFamily:"JetBrains Mono,monospace",fontSize:11,cursor:"pointer" }}>
+                    <input type="search" aria-label="Search installed applications" value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search…" style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.1)",color:"#0F172A",padding:"6px 11px",borderRadius:6,fontFamily:"JetBrains Mono,monospace",fontSize:11,width:160 }}/>
+                    <select aria-label="Sort applications by" value={sortBy} onChange={e=>setSortBy(e.target.value)} style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.1)",color:"#475569",padding:"6px 10px",borderRadius:6,fontFamily:"JetBrains Mono,monospace",fontSize:11,cursor:"pointer" }}>
                       <option value="severity">Severity</option><option value="cves">CVE Count</option><option value="name">Name</option>
                     </select>
-                    <button onClick={handleScanAll} disabled={!!scanAllProg} style={{ background:"linear-gradient(135deg,#8b7dff,#6d5ef0)",border:"none",color:"white",boxShadow:"0 4px 14px rgba(109,94,240,0.35)",padding:"6px 14px",borderRadius:6,cursor:"pointer",fontFamily:"inherit",fontWeight:600,fontSize:11,opacity:scanAllProg?0.6:1 }}>{scanAllProg?`${scanAllProg.cur}/${scanAllProg.total}`:"Scan All"}</button>
+                    <button type="button" onClick={handleScanAll} disabled={!!scanAllProg} style={{ background:"linear-gradient(135deg,#8b7dff,#6d5ef0)",border:"none",color:"white",boxShadow:"0 4px 14px rgba(109,94,240,0.35)",padding:"6px 14px",borderRadius:6,cursor:"pointer",fontFamily:"inherit",fontWeight:600,fontSize:11,opacity:scanAllProg?0.6:1 }}>{scanAllProg?`${scanAllProg.cur}/${scanAllProg.total}`:"Scan All"}</button>
                   </div>
                 </div>
-                {scanAllProg && <div style={{ marginBottom:10,background:"rgba(15,23,42,0.04)",borderRadius:2,height:3,overflow:"hidden" }}><div style={{ height:"100%",background:"linear-gradient(90deg,#4f46e5,#7c3aed)",width:`${(scanAllProg.cur/scanAllProg.total)*100}%`,transition:"width 0.3s ease" }}/></div>}
-                {filteredApps.map(app => <AppRow key={app.name} app={app} cveResult={cveResults[app.name]} scanning={scanning[app.name]} patching={patching[app.name]} needsAdmin={patchStatus[app.name]==="needs_admin"} onScan={handleCVEScan} onPatch={handlePatch} onAI={(a,c)=>setAiTarget({app:a,cves:c})} kevSet={kevSet} availableUpdates={availUpdates}/>)}
-                {filteredApps.length===0 && <div style={{ textAlign:"center",padding:50,color:"#64748B",fontFamily:"JetBrains Mono,monospace",fontSize:12 }}>No apps match your search.</div>}
+                {scanAllProg && <div style={{ marginBottom:10,background:"rgba(15,23,42,0.04)",borderRadius:2,height:3,overflow:"hidden" }}><div style={{ height:"100%",background:"linear-gradient(90deg,#8b7dff,#6d5ef0)",width:`${(scanAllProg.cur/scanAllProg.total)*100}%`,transition:"width 0.3s ease" }}/></div>}
+                {loadingApps && installedApps.length===0 ? <SkeletonRows n={7}/> : <>
+                  {filteredApps.map(app => <AppRow key={app.name} app={app} cveResult={cveResults[app.name]} scanning={scanning[app.name]} patching={patching[app.name]} needsAdmin={patchStatus[app.name]==="needs_admin"} onScan={handleCVEScan} onPatch={handlePatch} onAI={(a,c)=>setAiTarget({app:a,cves:c})} kevSet={kevSet} availableUpdates={availUpdates}/>)}
+                  {filteredApps.length===0 && (installedApps.length===0
+                    ? <EmptyState icon="apps" title="No applications found"
+                        body="PatchGuard reads your installed software from the Windows registry, /Applications and Homebrew on macOS, or dpkg on Linux. If you expected to see apps here, the inventory may not have finished — run it again."
+                        action="Refresh inventory" onAction={handleScanApps}/>
+                    : <EmptyState icon="search" title="No matches"
+                        body={`None of your ${installedApps.length} installed apps match “${search}”.`}
+                        action="Clear search" onAction={()=>setSearch("")}/>)}
+                </>}
               </div>
             )}
 
@@ -812,13 +1042,13 @@ export default function PatchGuardPro() {
               <div style={{ animation:"pg-fadein 0.25s ease" }}>
                 <div style={{ display:"flex",alignItems:"flex-start",justifyContent:"space-between",gap:12,flexWrap:"wrap",marginBottom:13 }}>
                   <div><h2 style={{ fontSize:17,fontWeight:600,letterSpacing:"-0.3px" }}>CVE Explorer</h2><p style={{ color:"#64748B",fontSize:12,marginTop:2 }}>{cveFilterActive?`${cveFiltered.length} of ${cveRows.length} shown`:`${allCVEs.length} vulnerabilities`} · {scanned} apps scanned</p></div>
-                  {allCVEs.length>0 && <input value={cveSearch} onChange={e=>setCveSearch(e.target.value)} placeholder="Search CVE · app · text…" style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.1)",color:"#0F172A",padding:"6px 11px",borderRadius:6,fontFamily:"JetBrains Mono,monospace",fontSize:11,width:210 }}/>}
+                  {allCVEs.length>0 && <input type="search" aria-label="Search vulnerabilities by CVE ID, application or description" value={cveSearch} onChange={e=>setCveSearch(e.target.value)} placeholder="Search CVE · app · text…" style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.1)",color:"#0F172A",padding:"6px 11px",borderRadius:6,fontFamily:"JetBrains Mono,monospace",fontSize:11,width:210 }}/>}
                 </div>
                 {allCVEs.length>0 && (
                   <div style={{ display:"flex",gap:6,marginBottom:14,flexWrap:"wrap" }}>
                     {[["ALL","All"],["CRITICAL","Critical"],["HIGH","High"],["MEDIUM","Medium"],["LOW","Low"],["KEV","⚠ KEV"]].map(([v,label])=>{
                       const active=cveSev===v, col=v==="ALL"?"#6D28D9":v==="KEV"?"#DC2626":SEV[v]?.color||"#6D28D9";
-                      return <button key={v} onClick={()=>setCveSev(v)} style={{ background:active?`${col}1f`:"rgba(15,23,42,0.03)",border:`1px solid ${active?col+"66":"rgba(15,23,42,0.08)"}`,color:active?col:"#64748B",padding:"5px 11px",borderRadius:6,cursor:"pointer",fontSize:11,fontFamily:"JetBrains Mono,monospace",fontWeight:active?700:500,display:"flex",gap:5,alignItems:"center" }}>{label}<span style={{ opacity:0.7,fontSize:10 }}>{cveSevCount(v)}</span></button>;
+                      return <button type="button" key={v} aria-pressed={active} onClick={()=>setCveSev(v)} style={{ background:active?`${col}1f`:"rgba(15,23,42,0.03)",border:`1px solid ${active?col+"66":"rgba(15,23,42,0.08)"}`,color:active?col:"#64748B",padding:"5px 11px",borderRadius:6,cursor:"pointer",fontSize:11,fontFamily:"JetBrains Mono,monospace",fontWeight:active?700:500,display:"flex",gap:5,alignItems:"center" }}>{label}<span style={{ opacity:0.7,fontSize:10 }}>{cveSevCount(v)}</span></button>;
                     })}
                   </div>
                 )}
@@ -878,8 +1108,12 @@ export default function PatchGuardPro() {
                 <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:12 }}>
                   {[{icon:"landmark",title:"CISA KEV Catalog",sub:"KNOWN EXPLOITED VULNERABILITIES",body:kevOk?`CISA's catalog tracks CVEs confirmed weaponized by real attackers. Your system has ${kevExp} exposure${kevExp!==1?"s":""} out of ${kevSet.size.toLocaleString()} total entries.`:"CISA's catalog couldn't be loaded, so apps can't be checked against the actively-exploited list right now. Severity scores are unaffected. It retries on next launch.",stats:[{l:"Total KEV",v:kevLoading?"…":kevOk?kevSet.size.toLocaleString():"—",c:kevOk?"#DC2626":"#CA8A04"},{l:"Your Exposure",v:kevOk?kevExp:"—",c:!kevOk?"#CA8A04":kevExp?"#DC2626":"#16A34A"}]},
                    {icon:"database",title:"NIST NVD",sub:"NATIONAL VULNERABILITY DATABASE",body:"All CVE data is queried live from the NVD. CVSS v3.1 scores, CWE weakness codes, and publication dates included. No local database needed.",stats:[{l:"CVEs Found",v:allCVEs.length,c:"#6D28D9"},{l:"Apps Scanned",v:scanned,c:"#16A34A"}]},
-                   {icon:"sparkle",title:"Claude AI",sub:"SECURE PROXY · API KEY NOT IN APP",body:"Remediation analysis routes through a Cloudflare Worker — validated, rate-limited (20/hr), and server-side system-prompt injected. The API key never touches this app.",stats:[{l:"Rate Limit",v:"20 / hr",c:"#16A34A"},{l:"Key Exposed",v:"Never",c:"#16A34A"}]},
-                   {icon:"download",title:"winget / brew",sub:"ONE-CLICK PATCHING",body:"Package IDs pass a strict allowlist regex before reaching the shell. --disable-interactivity prevents UAC prompt injection. Stdout capped at 4 KB.",stats:[{l:"Validation",v:"Strict",c:"#16A34A"},{l:"Shell Safe",v:"Yes",c:"#16A34A"}]},
+                   {icon:"sparkle",title:"Claude AI",sub:AI_ENABLED?"SECURE PROXY · API KEY NOT IN APP":"NOT CONFIGURED IN THIS BUILD",
+                    body:AI_ENABLED
+                      ? "Remediation analysis routes through a Cloudflare Worker — origin-checked, token-authenticated, rate-limited, and given its system prompt server-side. The API key never touches this app."
+                      : "No proxy URL or app token was supplied at build time, so AI remediation write-ups are disabled. This is deliberate: shipping a fallback token would publish it to every user. CVE scanning, KEV matching and patching are unaffected.",
+                    stats:[{l:"Rate Limit",v:AI_ENABLED?"20 / hr":"—",c:AI_ENABLED?"#16A34A":"#64748B"},{l:"Key Exposed",v:"Never",c:"#16A34A"}]},
+                   {icon:"download",title:"winget / brew",sub:"ONE-CLICK PATCHING",body:"Package IDs pass a strict character allowlist and cannot begin with '-', so they can never be read as a flag. Updates are executed directly — no shell is involved on any path. --disable-interactivity prevents UAC prompt injection; captured stdout is capped at 4 KB.",stats:[{l:"Validation",v:"Strict",c:"#16A34A"},{l:"Shell Safe",v:"Yes",c:"#16A34A"}]},
                   ].map(c=>(
                     <div key={c.title} style={{ background:"#FFFFFF",border:"1px solid rgba(15,23,42,0.1)",borderRadius:10,padding:"15px" }}>
                       <div style={{ display:"flex",alignItems:"center",gap:9,marginBottom:10 }}>
@@ -912,7 +1146,7 @@ export default function PatchGuardPro() {
 
             <div style={{ marginTop:24,paddingTop:12,borderTop:"1px solid rgba(15,23,42,0.04)",display:"flex",justifyContent:"space-between" }}>
               <span style={{ fontSize:9,fontFamily:"JetBrains Mono,monospace",color:"rgba(15,23,42,0.2)" }}>NIST NVD · CISA KEV · ANTHROPIC CLAUDE</span>
-              <span style={{ fontSize:9,fontFamily:"JetBrains Mono,monospace",color:"rgba(15,23,42,0.2)" }}>PATCHGUARD PRO v1.0.0</span>
+              <span style={{ fontSize:9,fontFamily:"JetBrains Mono,monospace",color:"rgba(15,23,42,0.2)" }}>PATCHGUARD PRO v{APP_VERSION}</span>
             </div>
           </div>
         </div>

@@ -1,17 +1,23 @@
 import { useState } from "react";
-import { saveSettings, clearAllData, checkForUpdates, startScheduler } from "../hooks/useStorage.js";
+import { saveSettings, clearAllData, checkForUpdates, startScheduler, APP_VERSION } from "../hooks/useStorage.js";
 
+// A real switch, not a clickable div: keyboard-operable and announced correctly
+// by a screen reader.
 function Toggle({ value, onChange, label, sub }) {
   return (
-    <div onClick={() => onChange(!value)} style={{ display:"flex",justifyContent:"space-between",alignItems:"center",padding:"12px 0",borderBottom:"1px solid rgba(15,23,42,0.05)",cursor:"pointer" }}>
-      <div>
-        <div style={{ fontSize:13,color:"#0F172A",fontWeight:500 }}>{label}</div>
-        {sub && <div style={{ fontSize:11,color:"#64748B",marginTop:2,fontFamily:"JetBrains Mono,monospace" }}>{sub}</div>}
-      </div>
-      <div style={{ width:36,height:20,borderRadius:10,background:value?"#7c6ff7":"rgba(15,23,42,0.1)",position:"relative",transition:"background 0.2s",flexShrink:0 }}>
-        <div style={{ position:"absolute",top:3,left:value?19:3,width:14,height:14,borderRadius:"50%",background:"white",transition:"left 0.2s" }}/>
-      </div>
-    </div>
+    <button
+      type="button" role="switch" aria-checked={value}
+      onClick={() => onChange(!value)}
+      style={{ width:"100%",textAlign:"left",font:"inherit",background:"none",border:"none",display:"flex",justifyContent:"space-between",alignItems:"center",gap:14,padding:"12px 0",borderBottom:"1px solid rgba(15,23,42,0.05)",cursor:"pointer",color:"inherit" }}
+    >
+      <span>
+        <span style={{ display:"block",fontSize:13,color:"#0F172A",fontWeight:500 }}>{label}</span>
+        {sub && <span style={{ display:"block",fontSize:11,color:"#64748B",marginTop:2,fontFamily:"JetBrains Mono,monospace" }}>{sub}</span>}
+      </span>
+      <span aria-hidden="true" style={{ width:36,height:20,borderRadius:10,background:value?"#7c6ff7":"rgba(15,23,42,0.1)",position:"relative",transition:"background 0.2s",flexShrink:0,display:"block" }}>
+        <span style={{ position:"absolute",top:3,left:value?19:3,width:14,height:14,borderRadius:"50%",background:"white",transition:"left 0.2s",display:"block" }}/>
+      </span>
+    </button>
   );
 }
 
@@ -45,7 +51,13 @@ export default function SettingsPanel({ settings, onSettingsChange, notify }) {
   const handleUpdate = async () => {
     setChecking(true);
     const info = await checkForUpdates(); setUpdate(info); setChecking(false);
-    if (!info?.available) notify("✓ You're on the latest version");
+    // Never claim "you're up to date" for a build with no release channel — the
+    // whole point of an update check in a security tool is that its answer is
+    // trustworthy. See UPDATE_REPO in src-tauri/src/lib.rs.
+    if (info?.configured === false) notify("Update checks aren't configured in this build", "#CA8A04");
+    else if (info?.available)       notify(`v${info.latest_version} is available`, "#CA8A04");
+    else if (info?.latest_version)  notify("✓ You're on the latest version");
+    else                            notify("Couldn't reach the update server", "#CA8A04");
   };
 
   const handleClear = async () => {
@@ -79,9 +91,9 @@ export default function SettingsPanel({ settings, onSettingsChange, notify }) {
 
       <Section title="Scan Speed (optional)">
         <div style={{ padding:"12px 0" }}>
-          <div style={{ fontSize:13,color:"#0F172A",fontWeight:500,marginBottom:4 }}>NVD API key</div>
+          <label htmlFor="pg-nvd-key" style={{ display:"block",fontSize:13,color:"#0F172A",fontWeight:500,marginBottom:4 }}>NVD API key</label>
           <div style={{ fontSize:11,color:"#64748B",marginBottom:9,lineHeight:1.55 }}>Without a key, scans are paced to ~1 app every 6 seconds to respect NVD's free rate limit. A free key speeds scanning up roughly 8×. Get one at <span style={{ fontFamily:"JetBrains Mono,monospace",color:"#6D28D9" }}>nvd.nist.gov/developers/request-an-api-key</span> — it's stored only on this device.</div>
-          <input type="password" value={nvdKey} onChange={e => saveNvdKey(e.target.value)} placeholder="Paste your NVD API key (optional)"
+          <input id="pg-nvd-key" type="password" autoComplete="off" spellCheck={false} value={nvdKey} onChange={e => saveNvdKey(e.target.value)} placeholder="Paste your NVD API key (optional)"
             style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.12)",color:"#0F172A",padding:"8px 12px",borderRadius:7,fontFamily:"JetBrains Mono,monospace",fontSize:12,width:"100%",outline:"none" }}/>
           {nvdKey.trim() && <div style={{ fontSize:11,color:"#16A34A",marginTop:6,fontFamily:"JetBrains Mono,monospace" }}>✓ Key saved — faster scanning enabled</div>}
         </div>
@@ -92,22 +104,16 @@ export default function SettingsPanel({ settings, onSettingsChange, notify }) {
         <Toggle value={local.notify_on_kev}      onChange={v => upd("notify_on_kev",v)}      label="CISA KEV matches"           sub="Alert when a CVE is on the actively-exploited list"/>
       </Section>
 
-      <Section title="Email Digest">
-        <Toggle value={local.email_digest} onChange={v => upd("email_digest",v)} label="Weekly email summary" sub="Get a weekly rundown of your security status"/>
-        {local.email_digest && (
-          <div style={{ padding:"10px 0 12px" }}>
-            <input value={local.email_address||""} onChange={e => upd("email_address",e.target.value)} placeholder="you@example.com"
-              style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.12)",color:"#0F172A",padding:"8px 12px",borderRadius:7,fontFamily:"JetBrains Mono,monospace",fontSize:12,width:"100%",outline:"none" }}/>
-          </div>
-        )}
-      </Section>
-
       <Section title="Updates">
         <div style={{ padding:"12px 0",display:"flex",justifyContent:"space-between",alignItems:"center" }}>
           <div>
             <div style={{ fontSize:13,color:"#0F172A",fontWeight:500 }}>PatchGuard Pro</div>
             <div style={{ fontSize:11,fontFamily:"JetBrains Mono,monospace",color:"#64748B",marginTop:2 }}>
-              {updateInfo ? (updateInfo.available ? <span style={{ color:"#CA8A04" }}>v{updateInfo.latest_version} available</span> : <span style={{ color:"#16A34A" }}>Up to date</span>) : "v1.0.0"}
+              {!updateInfo                     ? `v${APP_VERSION}`
+                : updateInfo.configured === false ? <span style={{ color:"#CA8A04" }}>v{APP_VERSION} · no release channel in this build</span>
+                : updateInfo.available            ? <span style={{ color:"#CA8A04" }}>v{updateInfo.latest_version} available</span>
+                : updateInfo.latest_version       ? <span style={{ color:"#16A34A" }}>v{APP_VERSION} · up to date</span>
+                :                                   <span style={{ color:"#CA8A04" }}>v{APP_VERSION} · update server unreachable</span>}
             </div>
           </div>
           <button onClick={handleUpdate} disabled={checking} style={{ background:"rgba(15,23,42,0.04)",border:"1px solid rgba(15,23,42,0.1)",color:"#475569",padding:"7px 14px",borderRadius:7,cursor:"pointer",fontFamily:"inherit",fontSize:11,fontWeight:500,opacity:checking?0.5:1 }}>

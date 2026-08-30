@@ -1,5 +1,7 @@
 node_modules/
 src-tauri/target/
+# tauri-build regenerates these ACL/capability schemas on every compile
+src-tauri/gen/
 dist/
 .env
 .env.local
