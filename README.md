@@ -4,7 +4,15 @@
 
 Built with Tauri 2 (Rust backend) + React 19. Windows and macOS.
 
-![Dashboard](docs/screenshots/dashboard.png)
+![PatchGuard Pro dashboard: system risk 41, 17 CVEs across 10 apps, 1 on CISA's actively-exploited list](docs/screenshots/dashboard.png)
+
+<sub>**About these screenshots.** They are captures of the running app, not
+mockups. Every CVE, CVSS score, description and version verdict comes from a
+live NIST NVD query, and the KEV column is matched against the real CISA
+catalog for the date shown (1,685 entries). The installed-app inventory is the
+built-in demo set rather than a real machine, and the AI write-up is a
+representative response in the schema the app requests — everything else is the
+product doing its actual job.</sub>
 
 ---
 
@@ -24,14 +32,43 @@ Patching shells out to `winget` / `brew` with a package identifier. Every identi
 ```rust
 // src-tauri/src/lib.rs
 fn validate_package_id(id: &str) -> Result<(), String> {
+    // The character allowlist is what does the work: every shell metacharacter,
+    // quote, space and path separator is outside it.
     if !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.'|'-'|'_'|'+')) { … }
-    let forbidden = ["..","//","\\","/","\n","\r","\t",";","&&","||","|","`","$",
-                     "(",")","{","}","<",">","\"","'","~","@","!"];
-    …
+    // An ID starting with '-' would be read by winget/brew as a *flag* rather
+    // than a package — the argument-level equivalent of shell injection.
+    if id.starts_with('-') { … }
+    if id.contains("..")   { … }
+    Ok(())
 }
 ```
 
 This runs before **both** the normal and the elevated code paths, and a unit test asserts that *every entry in the built-in package map* passes it — so a bad table entry can never become an injection vector. `--disable-interactivity` is set on all winget calls to prevent UAC prompt injection, and captured stdout is capped at 4 KB.
+
+### 1b. The shell that wasn't there: `cmd /C start`
+
+`open_url` opened a CVE's reference page in the user's browser. On Windows it did this:
+
+```rust
+Command::new("cmd").args(["/C", "start", "", &url])   // ← the bug
+```
+
+Rust passes arguments to `CreateProcess` as data, which is safe — but `cmd.exe` then **re-parses its own command line**, and Rust only quotes an argument that contains whitespace. `&` doesn't trigger quoting, and `&` is both perfectly legal in a URL query string *and* a command separator to cmd:
+
+```
+https://example.com/a?x=1&calc     →  cmd runs:  start "" https://example.com/a?x=1
+                                                  calc
+```
+
+The URLs in question come from NVD reference data — untrusted external input. `%VAR%` expansion was available on the same path.
+
+The fix removes the shell rather than trying to escape for it. `rundll32 url.dll,FileProtocolHandler <url>` receives the URL as a single `CreateProcess` argument with no command interpreter anywhere in the chain, so `&` is inert. `validate_url()` was tightened alongside it to the RFC 3986 character set (rejecting whitespace, quotes, backslash, `< > | ^` and backtick) and to reject userinfo, since `https://www.microsoft.com@evil.example/` shows one host and opens another.
+
+**Takeaway.** "The arguments are passed safely" is a claim about one layer. It stops being true the moment a second parser — cmd.exe, a shell, `sh -c` — gets to read the same string again.
+
+The `NVD ↗` control on every finding is what made this reachable: it hands an NVD-supplied URL to the OS opener.
+
+![Applications tab: expanded findings for Zoom and Notepad++ with per-CVE NVD links, KEV badges and version verdicts](docs/screenshots/applications.png)
 
 ### 2. No secrets in the client
 The AI explanation feature needs an Anthropic API key. Shipping one in a desktop binary means shipping it to every user, so the key never enters the app. Requests go through a Cloudflare Worker that enforces:
@@ -45,11 +82,19 @@ The AI explanation feature needs an Anthropic API key. Shipping one in a desktop
 
 A build without `VITE_APP_TOKEN` **disables AI** rather than falling back to a placeholder token that is public in this repo.
 
+The output is written for someone who does not know what a CPE range is:
+
+![AI remediation modal for Notepad++: plain-English risk summary, CISA KEV callout, and a three-step fix](docs/screenshots/ai-analysis.png)
+
 ### 3. Privilege model, handled honestly
 Updating a per-user app (Chrome) needs no elevation; updating a per-machine app (7-Zip, Notepad++) does. The app runs unelevated, detects when an update was blocked by permissions, and surfaces a **"Retry as admin"** action instead of reporting a misleading "no update found."
 
 - **Windows:** relaunches winget through `Start-Process -Verb RunAs` — one expected UAC prompt, with a declined prompt (exit 1223) reported clearly.
 - **macOS:** opens Terminal running the `brew` command so the user can authenticate, because Homebrew must never run as root.
+
+![Patch All modal: three apps updated, two reporting "Needs admin", with a "Retry 2 as admin" action](docs/screenshots/patch-all.png)
+
+Per-machine installers surface as **Needs admin** rather than as failures, and the retry pass re-runs only those two.
 
 ### 4. Calibrated confidence — the false-positive problem
 A naive NVD keyword search reports a fully-patched Chrome as vulnerable to CVEs from 2009. Two filters fix this:
@@ -59,11 +104,35 @@ A naive NVD keyword search reports a fully-patched Chrome as vulnerable to CVEs 
 
 Crucially, when NVD provides no version data the CVE is **not** cleared — it's kept and labelled `VER?`. The tool says "I don't know" rather than guessing in either direction.
 
+In the Applications capture above, Notepad++ 8.5.4 shows five findings tagged `v8.5.4 AFFECTED`, two tagged `VER?`, and a footer reading *"12 more CVEs hidden — fixed in your version or a different product."* Those three states are the whole design: confirmed, unknown, and provably excluded — never silently dropped.
+
+![CVE Explorer: 17 findings filterable by severity, with the CISA KEV band pinned above the table](docs/screenshots/cve-explorer.png)
+
 ### 5. Failing loudly instead of silently
 Two places where the tool could have quietly lied to the user:
 
 - **NVD rate limiting.** NVD throttles unauthenticated callers to ~5 requests / 30s. A throttled lookup returns no CVEs — which renders identically to "this app is safe." Scans are now paced and cached (12 h), retry with backoff on 429/403, and a still-throttled lookup is reported as an **error with no result stored**, because a missing scan is honest and a stored empty one is a false "SAFE."
 - **The KEV outage state.** If CISA's catalog can't be loaded, the UI shows an amber **"KEV unavailable"** rather than a green "KEV 0."
+
+### 6. The dashboard is not allowed to reassure without evidence
+
+The KEV bug below turned out to be one instance of a general pattern, so it became a rule the whole UI is now held to: **an absence of data is never rendered as an assurance.**
+
+Applying it found three more of the same bug:
+
+| Where | Said | Actually meant |
+|---|---|---|
+| Risk dial, first run | green **SECURE · 0** | nothing had been scanned at all |
+| Protection Status | **AI remediation · Secure proxy** | this build has no proxy configured |
+| Settings → Check Now | **"You're on the latest version"** | the update URL was a `YOUR_ORG` placeholder that 404s |
+| AI analysis header | a green **SAFE** chip | the badge was hardcoded to `level="NONE"`, so it read SAFE on every app — including one rated CRITICAL by the same header row |
+| Dashboard KEV counter, catalog unreachable | a green **0** | nothing was checked, so zero is not a finding. It now reads `–`, matching what the Threat Intel card already said. Found by screenshotting the degraded state rather than the healthy one. |
+
+All three now report what they actually know: `NOT SCANNED`, `Not configured`, and `no release channel in this build`. The update check carries an explicit `configured` flag rather than letting a failed request look like a negative result, and the settings screen no longer offers an email-digest or launch-at-login toggle, because neither had any implementation behind it.
+
+![First-run dashboard: the risk dial reads NOT SCANNED with em-dashes instead of a green zero](docs/screenshots/dashboard-first-run.png)
+
+The first-run dial. Before, this said **SECURE · 0** in green.
 
 ---
 
@@ -102,9 +171,11 @@ A Tauri webview is a browser context, so it enforces CORS exactly like Chrome do
 
 The app claimed "All data local · No telemetry" while loading webfonts from Google on every launch — sending the user's IP to a third party on startup. Fonts are now self-hosted (64 KB bundled), so the claim is true and the UI works offline. Verified: zero `googleapis`/`gstatic` references in the built output.
 
+The app also stopped collecting the machine's hostname and username. Neither was used for anything, and the hostname was rendered in the title bar — where "Alex-MacBook-Pro" identifies the owner in every screenshot and support ticket. The title bar shows the OS and architecture instead.
+
 Runtime network calls are limited to NVD, CISA, and the AI proxy (only when the user explicitly requests an explanation).
 
-The webview runs under a locked-down CSP — `object-src 'none'`, `base-uri 'self'`, `form-action 'none'`, `frame-ancestors 'none'`, no font/script CDNs — with dev-only origins isolated in a separate `devCsp`.
+The webview runs under a locked-down CSP — `object-src 'none'`, `base-uri 'self'`, `form-action 'none'`, `frame-ancestors 'none'`, no font/script CDNs — with dev-only origins isolated in a separate `devCsp`. `script-src` carries no `'unsafe-inline'`: the Vite build emits zero inline scripts and Tauri injects its IPC bootstrap through the webview's init-script hook rather than the document, so dropping it costs nothing and removes the main XSS primitive from a UI that renders NVD-supplied CVE text.
 
 ---
 
@@ -112,10 +183,12 @@ The webview runs under a locked-down CSP — `object-src 'none'`, `base-uri 'sel
 
 ```bash
 npm test                                            # 26 frontend tests (Vitest)
-cargo test --manifest-path src-tauri/Cargo.toml     # 16 Rust tests
+cargo test --manifest-path src-tauri/Cargo.toml     # 24 Rust tests
 ```
 
-Rust tests cover the input validators and the package-ID map. Frontend tests cover the CVE matching logic — deliberately organised by failure direction, since the two failure modes have very different costs:
+Rust tests cover the input validators, the package-ID map, the update-channel
+slug, and settings backward-compatibility (an older `settings.json` containing
+keys that have since been removed must still load). Frontend tests cover the CVE matching logic — deliberately organised by failure direction, since the two failure modes have very different costs:
 
 - **false positives** — patched app still reported vulnerable, wrong product matched, `git` vs `gitlab`
 - **false negatives** — in-range CVE missed, nested CPE nodes skipped, a CVE cleared because NVD omitted version data
@@ -149,6 +222,37 @@ A **Glossary** explains every term the app uses (CVE, CVSS, KEV, NVD, UAC, "need
 
 ---
 
+## More of the interface
+
+<details>
+<summary><b>Onboarding, Scan History, Threat Intel, Glossary and Settings</b> — click to expand</summary>
+
+<br>
+
+**Onboarding** — five steps, and the scan starts when the user finishes rather than while they are still reading about it.
+
+![Onboarding step two: Scan, Check, Fix explained in three cards](docs/screenshots/onboarding.png)
+
+**Scan History** — one row per completed scan *run*. Appending on every per-app save meant a 30-app scan wrote 30 rows and rolled the entire 30-entry history off the end in a single pass; `save_scan_results` now takes an `append_history` flag so only a finished run is recorded. The two rows below are a full scan and the automatic re-check that follows patching — risk 46 → 34.
+
+![Scan History: risk-score trend chart with two runs, 46 falling to 34, flagged "Improving"](docs/screenshots/history.png)
+
+**Threat Intel** — where each number comes from, including the ones this build cannot back up.
+
+![Threat Intel: CISA KEV 1,685 entries, NVD live, Claude AI proxy, winget/brew validation](docs/screenshots/threat-intel.png)
+
+**Glossary** — every term the app puts on screen, in plain English.
+
+![Glossary tab explaining CVE, CVSS, KEV, NVD and admin permissions](docs/screenshots/glossary.png)
+
+**Settings** — only switches that are wired to real behaviour.
+
+![Settings: scan frequency, auto-patch, optional NVD API key, notification toggles, updates and data controls](docs/screenshots/settings.png)
+
+</details>
+
+---
+
 ## Running it
 
 ```bash
@@ -167,8 +271,9 @@ Being explicit about what isn't done:
 
 - **Background scanning is UI-bound.** The Rust scheduler fires an event, but CVE lookups live in the frontend, so scheduled scans only run while the window is open.
 - **Coverage is limited to the curated maps** (~55 apps). Unmapped apps scan but can't be auto-patched, and there's no vendor-page fallback yet.
-- **Email digest and launch-at-login** are settings toggles with no backend behind them.
-- **The auto-updater is not wired** — no updater config or signing key yet.
+- **Update checks are opt-in at build time.** Set `PATCHGUARD_UPDATE_REPO=owner/repo` to enable them; without it the app says so rather than reporting itself current. Binary signing and a real auto-updater are still not wired.
+- **Restored scans lose their version verdicts.** A scan reloaded from disk shows its CVEs as `VER?` rather than re-deriving `affected`/`not-affected`, because the CPE ranges aren't persisted — deliberately the cautious direction, but it means a restored view is noisier than a fresh one.
+- **The proxy's rate limit is a guardrail, not a quota.** KV is eventually consistent and the counter's read-modify-write isn't atomic, so a single IP can overshoot 20/hr slightly under concurrency.
 - **Scope is third-party apps only** — not the OS itself, Microsoft Store apps, or browser extensions.
 
 ## License
