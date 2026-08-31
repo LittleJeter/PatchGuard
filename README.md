@@ -136,6 +136,29 @@ The first-run dial. Before, this said **SECURE · 0** in green.
 
 ---
 
+## Case study: the build that never built
+
+Worth recording next to the CORS bug below, because it has the same shape.
+
+The Tauri backend did not compile. Three defects sat in `main`:
+
+- `tauri.conf.json` carried a `"_comment"` key inside `app.security`, and `installMode: "perUser"`
+  where the schema expects `currentUser`. Tauri's config schema is strict; both fail the build
+  script before a single line of Rust is compiled.
+- `.emit()` was called in four places with no `use tauri::Emitter` import. Tauri 2 moved `emit`
+  off `Manager`, so this is three `E0599`s.
+
+None of this is subtle — a single `cargo test` surfaces all of it in seconds. It survived because
+the frontend ran fine in a browser (the Tauri bridge falls back to mocks), the tests that were run
+were the frontend ones, and the Rust was reviewed by reading rather than by compiling. The visible
+half of the app worked, so the invisible half was assumed to.
+
+**Takeaway.** Reading code is not running it, and a review that never invokes the compiler is a
+review of what the code appears to say. The same instinct that makes this tool refuse to report an
+unchecked machine as secure applies to its own test claims.
+
+---
+
 ## Case study: a false negative hiding behind a green badge
 
 The bug I'm most glad I found.
@@ -269,6 +292,14 @@ Copy `.env.example` to `.env.local` for the AI proxy config. An optional free [N
 
 Being explicit about what isn't done:
 
+- **The packaged desktop app has never been run end to end.** This is the big one. The Rust backend
+  compiles, links and passes its unit tests, but the assembled Tauri application has not been
+  launched against a real machine — so the registry inventory, real `winget` / Homebrew invocation,
+  the UAC and Terminal elevation flows, the tray icon and OS notifications are unexercised at
+  runtime. Everything in the screenshots comes from a browser harness where the Tauri bridge is
+  mocked; the CVE data flowing through it is live, the patch results are simulated.
+- **Only the host target compiles locally.** The `cfg(windows)` and `cfg(linux)` branches are
+  checked by CI, not run.
 - **Background scanning is UI-bound.** The Rust scheduler fires an event, but CVE lookups live in the frontend, so scheduled scans only run while the window is open.
 - **Coverage is limited to the curated maps** (~55 apps). Unmapped apps scan but can't be auto-patched, and there's no vendor-page fallback yet.
 - **Update checks are opt-in at build time.** Set `PATCHGUARD_UPDATE_REPO=owner/repo` to enable them; without it the app says so rather than reporting itself current. Binary signing and a real auto-updater are still not wired.
