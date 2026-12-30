@@ -1,5 +1,7 @@
 # PatchGuard Pro
 
+[![CI](https://github.com/LittleJeter/PatchGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/LittleJeter/PatchGuard/actions/workflows/ci.yml)
+
 **A desktop vulnerability scanner for non-technical users.** It inventories the software installed on your machine, checks each app against the NIST NVD and CISA's Known Exploited Vulnerabilities catalog, explains the risk in plain English, and patches it with one click.
 
 Built with Tauri 2 (Rust backend) + React 19. Windows and macOS.
