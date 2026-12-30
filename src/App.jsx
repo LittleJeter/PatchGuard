@@ -11,7 +11,7 @@ import Help from "./components/Help.jsx";
 import { InfoTip } from "./components/InfoTip.jsx";
 import { versionStatus, appCpeGroups } from "./lib/cveMatch.js";
 import { loadSettings, saveSettings, saveScanResults, buildScanData, startScheduler, defaultSettings,
-         loadLastScan, hydrateScanResults, APP_VERSION } from "./hooks/useStorage.js";
+         loadLastScan, hydrateScanResults, deriveRiskDial, buildOfflineGuidance, APP_VERSION } from "./hooks/useStorage.js";
 
 // ─── TAURI BRIDGE ────────────────────────────────────────────────────────────
 // Browser-only: remember which apps were "patched" so the mock scanner reports a
@@ -77,6 +77,7 @@ const MOCK_APPS = [
 const IS_DEV     = !!import.meta.env.DEV;
 const PROXY_URL  = import.meta.env.VITE_PROXY_URL || (IS_DEV ? "http://localhost:8787" : "");
 const APP_TOKEN  = import.meta.env.VITE_APP_TOKEN || "";
+const AI_MODEL   = import.meta.env.VITE_AI_MODEL  || "gemini-2.5-flash";
 const AI_ENABLED = !!(PROXY_URL && APP_TOKEN);
 
 async function callAI(messages) {
@@ -87,7 +88,7 @@ async function callAI(messages) {
   }
   const res = await fetch(PROXY_URL, {
     method:"POST", headers:{ "Content-Type":"application/json", "X-App-Token":APP_TOKEN },
-    body: JSON.stringify({ model:"claude-sonnet-5", max_tokens:1000, messages }),
+    body: JSON.stringify({ model:AI_MODEL, max_tokens:1000, messages }),
   });
   if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error || `Proxy ${res.status}`); }
   return res.json();
@@ -274,20 +275,22 @@ function AIModal({ app, cves, kevSet, onClose }) {
   // Runs once per opened modal — the modal is remounted for each app.
   useEffect(() => { getAIAnalysis(app.name, app.version||"", cves, kevIds).then(r => { setAi(r); setLoading(false); }); }, []);
 
-  const uc = { IMMEDIATE:SEV.CRITICAL.color, HIGH:SEV.HIGH.color, MEDIUM:SEV.MEDIUM.color, LOW:SEV.LOW.color }[ai?.urgency]||"#16A34A";
+  const fallback = buildOfflineGuidance(app.name, app.version || "", cves, kevIds);
+  const shown = ai || fallback;
+  const uc = { IMMEDIATE:SEV.CRITICAL.color, HIGH:SEV.HIGH.color, MEDIUM:SEV.MEDIUM.color, LOW:SEV.LOW.color }[shown?.urgency]||"#16A34A";
 
   return (
     <div style={{ position:"fixed", inset:0, background:"rgba(15,23,42,0.4)", zIndex:300, display:"flex", alignItems:"center", justifyContent:"center", padding:20, backdropFilter:"blur(10px)" }} onClick={onClose}>
-      <div role="dialog" aria-modal="true" aria-label={`AI security analysis for ${app.name}`}
+      <div role="dialog" aria-modal="true" aria-label={`Security analysis for ${app.name}`}
         style={{ background:"#FFFFFF", border:"1px solid rgba(15,23,42,0.2)", borderRadius:13, width:"100%", maxWidth:490, maxHeight:"88vh", overflow:"auto" }} onClick={e=>e.stopPropagation()}>
         <div style={{ padding:"15px 19px", borderBottom:"1px solid rgba(15,23,42,0.1)", display:"flex", justifyContent:"space-between", alignItems:"flex-start" }}>
           <div>
-            <div style={{ display:"flex", alignItems:"center", gap:7, marginBottom:4 }}>
+            <div style={{ display:"flex", alignItems:"center", gap:7, marginBottom:4, flexWrap:"wrap" }}>
               <span title={`Highest CVE severity found for ${app.name}`} style={{ display:"inline-flex" }}><Badge level={worstSev} small/></span>
-              <span style={{ fontSize:10, fontFamily:"JetBrains Mono,monospace", color:"#6D28D9", background:"rgba(124,111,247,0.12)", border:"1px solid rgba(124,111,247,0.25)", padding:"2px 8px", borderRadius:4, fontWeight:700 }}>✦ AI ANALYSIS</span>
-              {ai && (() => {
-                const uCol = { IMMEDIATE:SEV.CRITICAL, HIGH:SEV.HIGH, MEDIUM:SEV.MEDIUM, LOW:SEV.LOW }[ai.urgency] || SEV.MEDIUM;
-                return <span title="How soon this should be dealt with" style={{ background:uCol.bg, color:uCol.color, border:`1px solid ${uCol.border}`, padding:"2px 8px", borderRadius:4, fontSize:9, fontWeight:700, fontFamily:"JetBrains Mono,monospace", letterSpacing:"0.4px", lineHeight:1.5 }}>FIX: {ai.urgency}</span>;
+              <span style={{ fontSize:10, fontFamily:"JetBrains Mono,monospace", color:ai?"#6D28D9":"#475569", background:ai?"rgba(124,111,247,0.12)":"rgba(15,23,42,0.06)", border:`1px solid ${ai?"rgba(124,111,247,0.25)":"rgba(15,23,42,0.14)"}`, padding:"2px 8px", borderRadius:4, fontWeight:700 }}>{ai ? "✦ AI ANALYSIS" : "LOCAL RULE SUMMARY"}</span>
+              {shown && (() => {
+                const uCol = { IMMEDIATE:SEV.CRITICAL, HIGH:SEV.HIGH, MEDIUM:SEV.MEDIUM, LOW:SEV.LOW }[shown.urgency] || SEV.MEDIUM;
+                return <span title="How soon this should be dealt with" style={{ background:uCol.bg, color:uCol.color, border:`1px solid ${uCol.border}`, padding:"2px 8px", borderRadius:4, fontSize:9, fontWeight:700, fontFamily:"JetBrains Mono,monospace", letterSpacing:"0.4px", lineHeight:1.5 }}>FIX: {shown.urgency}</span>;
               })()}
             </div>
             <div style={{ fontSize:14, fontWeight:600, color:"#0F172A" }}>{app.name} <span style={{ color:"#64748B", fontWeight:400, fontSize:11, fontFamily:"JetBrains Mono,monospace" }}>v{app.version}</span></div>
@@ -296,19 +299,20 @@ function AIModal({ app, cves, kevSet, onClose }) {
         </div>
         <div style={{ padding:"15px 19px", display:"flex", flexDirection:"column", gap:10 }}>
           {loading ? (
-            <div style={{ textAlign:"center", padding:"42px 0" }}><Dots/><div style={{ color:"#64748B", fontFamily:"JetBrains Mono,monospace", fontSize:12, marginTop:11 }}>Analyzing {cves.length} CVEs with Claude AI…</div></div>
-          ) : !ai ? (
-            <div style={{ color:"#64748B", fontSize:12.5, textAlign:"center", padding:"26px 10px", lineHeight:1.7 }}>
-              <div style={{ fontFamily:"JetBrains Mono,monospace", color:"#CA8A04", marginBottom:6 }}>AI analysis unavailable</div>
-              {AI_ENABLED
-                ? "The proxy didn't respond. Everything else on this page — CVE list, CVSS scores and KEV status — is unaffected."
-                : "This build has no AI proxy configured (VITE_PROXY_URL / VITE_APP_TOKEN), so remediation write-ups are turned off. CVE scanning is unaffected."}
-            </div>
+            <div style={{ textAlign:"center", padding:"42px 0" }}><Dots/><div style={{ color:"#64748B", fontFamily:"JetBrains Mono,monospace", fontSize:12, marginTop:11 }}>Analyzing {cves.length} CVEs with AI…</div></div>
           ) : (
             <>
+              {!ai && (
+                <div style={{ background:"rgba(202,138,4,0.08)", border:"1px solid rgba(202,138,4,0.25)", borderRadius:8, padding:"9px 12px", fontSize:11.5, color:"#78350F", lineHeight:1.55 }}>
+                  <strong style={{ fontFamily:"JetBrains Mono,monospace", fontSize:10.5 }}>Offline deterministic fallback · </strong>
+                  {AI_ENABLED
+                    ? "The AI proxy did not respond, so the guidance below was synthesized locally from CVSS and CISA KEV metadata."
+                    : "No AI proxy is configured in this build (VITE_PROXY_URL / VITE_APP_TOKEN), so the guidance below is synthesized deterministically from local CVSS and KEV metadata."}
+                </div>
+              )}
               <div style={{ background:`${uc}0d`, border:`1px solid ${uc}33`, borderRadius:9, padding:"11px 13px" }}>
                 <div style={{ color:uc, fontSize:9, fontFamily:"JetBrains Mono,monospace", letterSpacing:1.5, marginBottom:5, textTransform:"uppercase" }}>Risk Assessment</div>
-                <p style={{ color:"rgba(15,23,42,0.78)", fontSize:13, lineHeight:1.65, margin:0 }}>{ai.riskSummary}</p>
+                <p style={{ color:"rgba(15,23,42,0.78)", fontSize:13, lineHeight:1.65, margin:0 }}>{shown.riskSummary}</p>
               </div>
               {kevIds.length>0 && <div style={{ background:"rgba(220,38,38,0.07)", border:"1px solid rgba(220,38,38,0.22)", borderRadius:9, padding:"11px 13px", display:"flex", gap:9 }}>
                 <span style={{ fontSize:16, flexShrink:0 }}>⚠️</span>
@@ -316,13 +320,13 @@ function AIModal({ app, cves, kevSet, onClose }) {
               </div>}
               <div style={{ background:"rgba(22,163,74,0.08)", border:"1px solid rgba(22,163,74,0.18)", borderRadius:9, padding:"11px 13px" }}>
                 <div style={{ color:"#16A34A", fontSize:9, fontFamily:"JetBrains Mono,monospace", letterSpacing:1.5, marginBottom:5, textTransform:"uppercase" }}>Do This Now</div>
-                <p style={{ color:"rgba(15,23,42,0.82)", fontSize:13, margin:0 }}>{ai.immediateAction}</p>
+                <p style={{ color:"rgba(15,23,42,0.82)", fontSize:13, margin:0 }}>{shown.immediateAction}</p>
               </div>
               <div>
                 <div style={{ color:"#64748B", fontSize:9, fontFamily:"JetBrains Mono,monospace", letterSpacing:1.5, marginBottom:7, textTransform:"uppercase" }}>Step-by-step Fix</div>
-                {(ai.remediationSteps||[]).map((s,i) => <div key={i} style={{ display:"flex", gap:9, padding:"7px 11px", background:"rgba(15,23,42,0.025)", borderRadius:6, marginBottom:4 }}><span style={{ color:"#7c6ff7", fontFamily:"JetBrains Mono,monospace", fontSize:10, fontWeight:600, minWidth:18 }}>0{i+1}</span><span style={{ color:"#475569", fontSize:12, lineHeight:1.5 }}>{s}</span></div>)}
+                {(shown.remediationSteps||[]).map((s,i) => <div key={i} style={{ display:"flex", gap:9, padding:"7px 11px", background:"rgba(15,23,42,0.025)", borderRadius:6, marginBottom:4 }}><span style={{ color:"#7c6ff7", fontFamily:"JetBrains Mono,monospace", fontSize:10, fontWeight:600, minWidth:18 }}>0{i+1}</span><span style={{ color:"#475569", fontSize:12, lineHeight:1.5 }}>{s}</span></div>)}
               </div>
-              {ai.workarounds && <div><div style={{ color:"#64748B", fontSize:9, fontFamily:"JetBrains Mono,monospace", letterSpacing:1.5, marginBottom:5, textTransform:"uppercase" }}>If You Can't Update Now</div><div style={{ color:"#475569", fontSize:12, padding:"9px 12px", background:"rgba(15,23,42,0.025)", borderRadius:8, lineHeight:1.65 }}>{ai.workarounds}</div></div>}
+              {shown.workarounds && <div><div style={{ color:"#64748B", fontSize:9, fontFamily:"JetBrains Mono,monospace", letterSpacing:1.5, marginBottom:5, textTransform:"uppercase" }}>If You Can't Update Now</div><div style={{ color:"#475569", fontSize:12, padding:"9px 12px", background:"rgba(15,23,42,0.025)", borderRadius:8, lineHeight:1.65 }}>{shown.workarounds}</div></div>}
             </>
           )}
         </div>
@@ -774,10 +778,9 @@ export default function PatchGuardPro() {
   // dashboard could say, and it is the same failure mode as the KEV bug in the
   // README: an absence of data rendered as an assurance.
   const unscored = scanned === 0;
-  const riskColor = unscored ? "#64748B"
-    : riskScore>=70?SEV.CRITICAL.color:riskScore>=45?SEV.HIGH.color:riskScore>=20?SEV.MEDIUM.color:"#16A34A";
-  const riskLabel = unscored ? "NOT SCANNED"
-    : riskScore>=70?"AT RISK":riskScore>=45?"WARNING":riskScore>=20?"FAIR":"SECURE";
+  const dial = deriveRiskDial({ scanned, kevLoading, kevOk, riskScore });
+  const riskColor = dial.color;
+  const riskLabel = dial.label;
 
   const filteredApps = installedApps
     .filter(a => !search || a.name.toLowerCase().includes(search.toLowerCase()))
@@ -908,19 +911,27 @@ export default function PatchGuardPro() {
                   </div>
                 )}
                 <div style={{ display:"grid", gridTemplateColumns:"240px 1fr", gap:12, marginBottom:12 }}>
-                  <div style={{ background:"#FFFFFF", border:`1px solid ${riskScore>40?riskColor+"2a":"rgba(15,23,42,0.1)"}`, borderRadius:10, padding:"18px 20px", display:"flex", flexDirection:"column", alignItems:"center", gap:8 }}>
+                  <div style={{ background:"#FFFFFF", border:`1px solid ${(dial.state==="degraded"||riskScore>40)?riskColor+"33":"rgba(15,23,42,0.1)"}`, borderRadius:10, padding:"18px 20px", display:"flex", flexDirection:"column", alignItems:"center", gap:8 }}>
                     <div style={{ fontSize:9, fontFamily:"JetBrains Mono,monospace", color:"#64748B", letterSpacing:2, textTransform:"uppercase", alignSelf:"flex-start", display:"flex", alignItems:"center", gap:5 }}>System Risk<InfoTip term="RISK" onLearnMore={()=>setTab("help")}/></div>
-                    <svg width={106} height={106} viewBox="0 0 106 106" role="img"
-                      aria-label={unscored ? "No apps scanned yet — no risk score available" : `Risk score ${riskScore} out of 100, ${riskLabel}`}>
-                      <circle cx={53} cy={53} r={r} fill="none" stroke="rgba(15,23,42,0.06)" strokeWidth={8}/>
-                      <circle cx={53} cy={53} r={r} fill="none" stroke={riskColor} strokeWidth={8}
-                        strokeDasharray={circ} strokeDashoffset={circ*(1-riskScore/100)}
-                        strokeLinecap="round" transform="rotate(-90 53 53)"
-                        style={{ filter:`drop-shadow(0 0 5px ${riskColor}55)` }}/>
-                      <text x={53} y={49} textAnchor="middle" fill={unscored?"#94A3B8":"#0F172A"} fontSize={22} fontWeight={600} fontFamily="JetBrains Mono,monospace">{unscored?"–":riskScore}</text>
-                      <text x={53} y={63} textAnchor="middle" fill={riskColor} fontSize={7} fontWeight={600} fontFamily="JetBrains Mono,monospace" letterSpacing={1.5}>{riskLabel}</text>
-                      <text x={53} y={75} textAnchor="middle" fill="rgba(15,23,42,0.28)" fontSize={7} fontFamily="JetBrains Mono,monospace">{scanned}/{installedApps.length} scanned</text>
-                    </svg>
+                    <div style={{ position:"relative", width:106, height:106 }}>
+                      {dial.progressValue !== null ? (
+                        <progress value={dial.progressValue} max={100} aria-label="System risk score" aria-valuetext={dial.ariaLabel}
+                          style={{ position:"absolute", width:1, height:1, overflow:"hidden", clip:"rect(0 0 0 0)", whiteSpace:"nowrap", border:0 }}/>
+                      ) : (
+                        <span role="status" aria-label={dial.ariaLabel}
+                          style={{ position:"absolute", width:1, height:1, overflow:"hidden", clip:"rect(0 0 0 0)", whiteSpace:"nowrap" }}/>
+                      )}
+                      <svg width={106} height={106} viewBox="0 0 106 106" aria-hidden="true">
+                        <circle cx={53} cy={53} r={r} fill="none" stroke="rgba(15,23,42,0.06)" strokeWidth={8}/>
+                        <circle cx={53} cy={53} r={r} fill="none" stroke={riskColor} strokeWidth={8}
+                          strokeDasharray={circ} strokeDashoffset={circ*(1-dial.ringRatio)}
+                          strokeLinecap="round" transform="rotate(-90 53 53)"
+                          style={{ filter:`drop-shadow(0 0 5px ${riskColor}55)` }}/>
+                        <text x={53} y={49} textAnchor="middle" fill={dial.state!=="scored"?"#94A3B8":"#0F172A"} fontSize={22} fontWeight={600} fontFamily="JetBrains Mono,monospace">{dial.displayValue}</text>
+                        <text x={53} y={63} textAnchor="middle" fill={riskColor} fontSize={7} fontWeight={600} fontFamily="JetBrains Mono,monospace" letterSpacing={1.3}>{riskLabel}</text>
+                        <text x={53} y={75} textAnchor="middle" fill="rgba(15,23,42,0.28)" fontSize={7} fontFamily="JetBrains Mono,monospace">{scanned}/{installedApps.length} scanned</text>
+                      </svg>
+                    </div>
                     <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:6, width:"100%" }}>
                       {[{l:"Total CVEs",v:unscored?"–":allCVEs.length,c:unscored?"#94A3B8":"#6D28D9",tip:"CVE",
                          title:unscored?"No apps scanned yet":`${allCVEs.length} findings across ${scanned} scanned app${scanned===1?"":"s"}`},
@@ -930,7 +941,7 @@ export default function PatchGuardPro() {
                     </div>
                   </div>
                   <div style={{ display:"grid", gridTemplateColumns:"repeat(4,1fr)", gridTemplateRows:"1fr 1fr", gap:8 }}>
-                    {[{l:"Critical",v:critC,c:"#DC2626"},{l:"High",v:highC,c:"#EA580C"},{l:"Medium",v:medC,c:"#CA8A04"},{l:"Low",v:lowC,c:"#0284C7"},{l:"At Risk",v:Object.values(cveResults).filter(r=>r.cves.some(c=>["CRITICAL","HIGH"].includes(c.severity))).length,c:"#EA580C"},{l:"Clean",v:Object.values(cveResults).filter(r=>r.cves.length===0).length,c:"#16A34A"},{l:"Updates",v:availUpdates.length,c:"#6D28D9"},{l:"Unscanned",v:installedApps.length-scanned,c:"#64748B"}].map(s=>(
+                    {[{l:"Critical",v:unscored?"–":critC,c:unscored?"#94A3B8":"#DC2626"},{l:"High",v:unscored?"–":highC,c:unscored?"#94A3B8":"#EA580C"},{l:"Medium",v:unscored?"–":medC,c:unscored?"#94A3B8":"#CA8A04"},{l:"Low",v:unscored?"–":lowC,c:unscored?"#94A3B8":"#0284C7"},{l:"At Risk",v:unscored?"–":Object.values(cveResults).filter(r=>r.cves.some(c=>["CRITICAL","HIGH"].includes(c.severity))).length,c:unscored?"#94A3B8":"#EA580C"},{l:"Clean",v:unscored?"–":Object.values(cveResults).filter(r=>r.cves.length===0).length,c:unscored?"#94A3B8":"#16A34A"},{l:"Updates",v:availUpdates.length,c:"#6D28D9"},{l:"Unscanned",v:installedApps.length-scanned,c:"#64748B"}].map(s=>(
                       <div key={s.l} style={{ background:"#FFFFFF",border:"1px solid rgba(15,23,42,0.1)",borderRadius:8,padding:"10px 12px" }}>
                         <div style={{ fontSize:8,fontFamily:"JetBrains Mono,monospace",color:"#64748B",letterSpacing:1,textTransform:"uppercase",marginBottom:4 }}>{s.l}</div>
                         <div style={{ fontSize:22,fontWeight:600,fontFamily:"JetBrains Mono,monospace",color:s.c }}>{s.v}</div>
@@ -1066,7 +1077,7 @@ export default function PatchGuardPro() {
                               <span style={{ fontSize:11,color:"#475569" }}>{app.name}</span>
                               <span style={{ marginLeft:"auto",fontFamily:"JetBrains Mono,monospace",fontSize:10,color:"#DC2626",fontWeight:600 }}>{cve.score}</span>
                             </div>
-                            <p style={{ fontSize:11,color:"#475569",lineHeight:1.5,margin:0 }}>{cve.description.slice(0,200)}</p>
+                            <p style={{ fontSize:11,color:"#475569",lineHeight:1.5,margin:0,display:"-webkit-box",WebkitLineClamp:2,WebkitBoxOrient:"vertical",overflow:"hidden" }}>{cve.description}</p>
                           </div>
                         )))}
                       </div>
@@ -1082,7 +1093,7 @@ export default function PatchGuardPro() {
                           <span style={{ fontFamily:"JetBrains Mono,monospace",color:"#6D28D9",fontWeight:500 }}>{row.id}</span>
                           <Badge level={row.severity} small/>
                           <span style={{ color:"#475569",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{row.appName}</span>
-                          <span style={{ color:"#64748B",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{row.description.slice(0,70)}…</span>
+                          <span style={{ color:"#64748B",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap" }}>{row.description}</span>
                           <div style={{ display:"flex",gap:4,alignItems:"center",justifyContent:"flex-end" }}>
                             {kevSet.has(row.id)&&<span style={{ fontSize:8,fontFamily:"JetBrains Mono,monospace",color:"#DC2626",fontWeight:800 }}>KEV</span>}
                             <span style={{ fontFamily:"JetBrains Mono,monospace",fontWeight:600,color:SEV[row.severity]?.color }}>{row.score}</span>
@@ -1108,10 +1119,10 @@ export default function PatchGuardPro() {
                 <div style={{ display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginBottom:12 }}>
                   {[{icon:"landmark",title:"CISA KEV Catalog",sub:"KNOWN EXPLOITED VULNERABILITIES",body:kevOk?`CISA's catalog tracks CVEs confirmed weaponized by real attackers. Your system has ${kevExp} exposure${kevExp!==1?"s":""} out of ${kevSet.size.toLocaleString()} total entries.`:"CISA's catalog couldn't be loaded, so apps can't be checked against the actively-exploited list right now. Severity scores are unaffected. It retries on next launch.",stats:[{l:"Total KEV",v:kevLoading?"…":kevOk?kevSet.size.toLocaleString():"—",c:kevOk?"#DC2626":"#CA8A04"},{l:"Your Exposure",v:kevOk?kevExp:"—",c:!kevOk?"#CA8A04":kevExp?"#DC2626":"#16A34A"}]},
                    {icon:"database",title:"NIST NVD",sub:"NATIONAL VULNERABILITY DATABASE",body:"All CVE data is queried live from the NVD. CVSS v3.1 scores, CWE weakness codes, and publication dates included. No local database needed.",stats:[{l:"CVEs Found",v:allCVEs.length,c:"#6D28D9"},{l:"Apps Scanned",v:scanned,c:"#16A34A"}]},
-                   {icon:"sparkle",title:"Claude AI",sub:AI_ENABLED?"SECURE PROXY · API KEY NOT IN APP":"NOT CONFIGURED IN THIS BUILD",
+                   {icon:"sparkle",title:"AI Remediation Proxy",sub:AI_ENABLED?"SECURE PROXY · GEMINI / CLAUDE":"OFFLINE RULE FALLBACK · NO PROXY CONFIGURED",
                     body:AI_ENABLED
-                      ? "Remediation analysis routes through a Cloudflare Worker — origin-checked, token-authenticated, rate-limited, and given its system prompt server-side. The API key never touches this app."
-                      : "No proxy URL or app token was supplied at build time, so AI remediation write-ups are disabled. This is deliberate: shipping a fallback token would publish it to every user. CVE scanning, KEV matching and patching are unaffected.",
+                      ? "Remediation analysis routes through a Cloudflare Worker supporting Google Gemini (gemini-2.5-flash) and Anthropic Claude — origin-checked, token-authenticated, rate-limited, and given its system prompt server-side. Provider API keys never touch this app."
+                      : "No proxy URL or app token was supplied at build time, so live LLM calls are disabled and the modal synthesizes deterministic local guidance from CVSS and KEV metadata instead.",
                     stats:[{l:"Rate Limit",v:AI_ENABLED?"20 / hr":"—",c:AI_ENABLED?"#16A34A":"#64748B"},{l:"Key Exposed",v:"Never",c:"#16A34A"}]},
                    {icon:"download",title:"winget / brew",sub:"ONE-CLICK PATCHING",body:"Package IDs pass a strict character allowlist and cannot begin with '-', so they can never be read as a flag. Updates are executed directly — no shell is involved on any path. --disable-interactivity prevents UAC prompt injection; captured stdout is capped at 4 KB.",stats:[{l:"Validation",v:"Strict",c:"#16A34A"},{l:"Shell Safe",v:"Yes",c:"#16A34A"}]},
                   ].map(c=>(
@@ -1145,7 +1156,7 @@ export default function PatchGuardPro() {
             {tab==="settings" && settings && <SettingsPanel settings={{ ...settings, winget_available:sysInfo?.winget_available, brew_available:sysInfo?.brew_available }} onSettingsChange={s=>setSettings(s)} notify={toast}/>}
 
             <div style={{ marginTop:24,paddingTop:12,borderTop:"1px solid rgba(15,23,42,0.04)",display:"flex",justifyContent:"space-between" }}>
-              <span style={{ fontSize:9,fontFamily:"JetBrains Mono,monospace",color:"rgba(15,23,42,0.2)" }}>NIST NVD · CISA KEV · ANTHROPIC CLAUDE</span>
+              <span style={{ fontSize:9,fontFamily:"JetBrains Mono,monospace",color:"rgba(15,23,42,0.2)" }}>NIST NVD · CISA KEV · GEMINI / CLAUDE PROXY</span>
               <span style={{ fontSize:9,fontFamily:"JetBrains Mono,monospace",color:"rgba(15,23,42,0.2)" }}>PATCHGUARD PRO v{APP_VERSION}</span>
             </div>
           </div>

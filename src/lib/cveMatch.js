@@ -95,11 +95,29 @@ export function cpeMatchTokens(m) {
   const p = (m.criteria || "").split(":");
   return new Set([...nameTokens(p[3] || ""), ...nameTokens(p[4] || "")]);
 }
+// Disambiguates short single-token app identifiers whose token appears inside
+// unrelated NVD CPE product names (e.g. "zoom" matching "inmatrix:zoom_player",
+// "zoom:zoom_x3_adsl_modem", and "zoom_media_gallery", or "python" matching an
+// OS CVE whose configuration happens to carry an auxiliary python tool).
+export const CPE_PRODUCT_ALLOWLIST = {
+  zoom:   new Set(["zoom", "meetings", "workplace", "zoom_workplace", "zoom_client_for_meetings", "rooms"]),
+  python: new Set(["python"]),
+  winrar: new Set(["winrar"]),
+  git:    new Set(["git", "git_for_windows"]),
+};
 // Does this cpeMatch belong to the app described by `groups`? (null groups → accept all.)
 export function cpeMatchIsForApp(m, groups) {
   if (!groups) return true;
+  const p = (m.criteria || "").split(":");
+  const product = (p[4] || "").toLowerCase();
   const tk = cpeMatchTokens(m);
-  return groups.some(g => g.every(t => tk.has(t)));
+  return groups.some(g => {
+    if (!g.every(t => tk.has(t))) return false;
+    if (g.length === 1 && CPE_PRODUCT_ALLOWLIST[g[0]]) {
+      return CPE_PRODUCT_ALLOWLIST[g[0]].has(product);
+    }
+    return true;
+  });
 }
 
 // "affected" | "not-affected" | "unknown" for installed version `v` vs a CVE.

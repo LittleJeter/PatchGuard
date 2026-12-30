@@ -79,6 +79,8 @@ pub struct StoredCVE {
     pub description: String,
     pub published: String,
     pub is_kev: bool,
+    #[serde(default)]
+    pub version_match: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -584,6 +586,41 @@ fn now_secs() -> u64 {
         .map(|d| d.as_secs()).unwrap_or(0)
 }
 
+const MAX_KEV_FEED_BYTES: usize = 10 * 1024 * 1024;
+
+fn is_valid_cve_id(id: &str) -> bool {
+    if !id.starts_with("CVE-") || id.len() > 20 {
+        return false;
+    }
+    let rest = &id[4..];
+    let Some((year, seq)) = rest.split_once('-') else { return false };
+    year.len() == 4
+        && year.chars().all(|c| c.is_ascii_digit())
+        && (4..=7).contains(&seq.len())
+        && seq.chars().all(|c| c.is_ascii_digit())
+}
+
+fn parse_kev_feed_bytes(bytes: &[u8]) -> Result<Vec<String>, String> {
+    if bytes.len() > MAX_KEV_FEED_BYTES {
+        return Err("CISA feed exceeded 10 MB safety limit".into());
+    }
+    let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let cve_ids: Vec<String> = json["vulnerabilities"]
+        .as_array()
+        .map(|v| {
+            v.iter()
+                .filter_map(|x| x["cveID"].as_str())
+                .filter(|id| is_valid_cve_id(id))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if cve_ids.is_empty() {
+        return Err("CISA feed contained no valid CVE entries".into());
+    }
+    Ok(cve_ids)
+}
+
 /// Fetch the CISA KEV catalog.
 ///
 /// This MUST happen in Rust: cisa.gov serves the feed without an
@@ -609,7 +646,7 @@ async fn fetch_kev_catalog(app_handle: AppHandle) -> Result<KevCatalog, String> 
         .timeout(std::time::Duration::from_secs(30))
         .build().map_err(|e| e.to_string())?;
 
-    let resp = client.get(KEV_URL).send().await
+    let mut resp = client.get(KEV_URL).send().await
         .map_err(|e| format!("Could not reach CISA: {}", e))?;
     if !resp.status().is_success() {
         // Serve a stale cache rather than pretending nothing is exploited.
@@ -619,11 +656,19 @@ async fn fetch_kev_catalog(app_handle: AppHandle) -> Result<KevCatalog, String> 
         return Err(format!("CISA returned HTTP {}", resp.status().as_u16()));
     }
 
-    let json: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    let cve_ids: Vec<String> = json["vulnerabilities"].as_array()
-        .map(|v| v.iter().filter_map(|x| x["cveID"].as_str().map(String::from)).collect())
-        .unwrap_or_default();
-    if cve_ids.is_empty() { return Err("CISA feed contained no entries".into()); }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_KEV_FEED_BYTES as u64 {
+            return Err("CISA feed exceeded 10 MB safety limit".into());
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > MAX_KEV_FEED_BYTES {
+            return Err("CISA feed exceeded 10 MB safety limit".into());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let cve_ids = parse_kev_feed_bytes(&buf)?;
 
     let catalog = KevCatalog { cve_ids, fetched_at: now_secs(), cached: false };
     let _ = write_json(&path, &catalog);
@@ -1074,5 +1119,44 @@ mod tests {
         assert_eq!(tokenize("7-Zip 22.01"), vec!["7", "zip", "22", "01"]);
         assert_eq!(tokenize("Notepad++"),   vec!["notepad"]);
         assert!(tokenize("   ").is_empty());
+    }
+
+    #[test] fn stored_cve_persists_version_match_and_loads_legacy_json() {
+        let legacy = r#"{"id":"CVE-2024-1234","score":8.8,"severity":"HIGH","description":"legacy","published":"2024-01-01","is_kev":false}"#;
+        let parsed_legacy: StoredCVE = serde_json::from_str(legacy).expect("legacy StoredCVE must load");
+        assert_eq!(parsed_legacy.version_match, None);
+
+        let modern = StoredCVE {
+            id: "CVE-2024-5678".into(),
+            score: 9.8,
+            severity: "CRITICAL".into(),
+            description: "modern".into(),
+            published: "2024-05-01".into(),
+            is_kev: true,
+            version_match: Some("affected".into()),
+        };
+        let encoded = serde_json::to_string(&modern).unwrap();
+        let round_trip: StoredCVE = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(round_trip.version_match.as_deref(), Some("affected"));
+    }
+
+    #[test] fn kev_feed_parser_validates_cve_ids_and_rejects_malformed_entries() {
+        assert!(is_valid_cve_id("CVE-2024-1234"));
+        assert!(is_valid_cve_id("CVE-2023-1234567"));
+        for bad in ["", "CVE-24-1234", "CVE-2024-123", "CVE-2024-12345678", "CVE-2024-12a4", "https://evil.example/CVE-2024-1234"] {
+            assert!(!is_valid_cve_id(bad), "Should reject invalid CVE ID: '{}'", bad);
+        }
+        let body = br#"{"vulnerabilities":[{"cveID":"CVE-2024-3094"},{"cveID":"NOT-A-CVE"},{"cveID":"CVE-2023-4863"}]}"#;
+        let ids = parse_kev_feed_bytes(body).expect("valid KEV payload must parse");
+        assert_eq!(ids, vec!["CVE-2024-3094".to_string(), "CVE-2023-4863".to_string()]);
+
+        let only_bad = br#"{"vulnerabilities":[{"cveID":"javascript:alert(1)"}]}"#;
+        assert!(parse_kev_feed_bytes(only_bad).is_err());
+    }
+
+    #[test] fn kev_feed_parser_rejects_oversized_payloads() {
+        let oversized = vec![b' '; MAX_KEV_FEED_BYTES + 1];
+        let err = parse_kev_feed_bytes(&oversized).unwrap_err();
+        assert!(err.contains("10 MB"));
     }
 }

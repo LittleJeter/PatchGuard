@@ -70,17 +70,17 @@ The `NVD ↗` control on every finding is what made this reachable: it hands an 
 
 ![Applications tab: expanded findings for Zoom and Notepad++ with per-CVE NVD links, KEV badges and version verdicts](docs/screenshots/applications.png)
 
-### 2. No secrets in the client
-The AI explanation feature needs an Anthropic API key. Shipping one in a desktop binary means shipping it to every user, so the key never enters the app. Requests go through a Cloudflare Worker that enforces:
+### 2. No secrets in the client (Gemini + Claude Worker proxy & offline fallback)
+The optional AI explanation feature routes through a Cloudflare Worker (`patchguard-proxy/src/worker.js`) supporting **Google Gemini (`gemini-2.5-flash`, primary)** and **Anthropic Claude (`claude-sonnet-4-5`, fallback)** — so provider API keys never enter the desktop binary. The Worker enforces:
 
-- origin allowlist (`tauri://` only in production — dev origins are gated behind an env flag)
-- app-token auth with a **constant-time** comparison
-- per-IP rate limiting (KV-backed)
-- request validation: model pinning, token caps, message caps, no `system`/`tools`/`stream` overrides
-- prompt-injection pattern filtering, server-side system prompt injection
-- response scrubbing
+- origin allowlist (`tauri://` only in production — dev origins are gated behind `ALLOW_DEV_ORIGINS`)
+- app-token auth (`X-App-Token`) with a **constant-time** comparison (`401`)
+- per-IP rate limiting (KV-backed, **failing closed with `503`** if `RATE_LIMIT_KV` is unconfigured in production)
+- `32 KB` payload ceiling (`413`), dotfile `404` guard, and `default-src 'none'` CSP headers
+- request validation: strict model allowlist, token/message caps, no `system`/`tools`/`stream` overrides (`400`)
+- prompt-injection pattern filtering and server-pinned `SYSTEM_PROMPT`
 
-A build without `VITE_APP_TOKEN` **disables AI** rather than falling back to a placeholder token that is public in this repo.
+A build without `VITE_APP_TOKEN` **disables live AI calls** rather than falling back to a public token, and synthesizes a clearly badged **deterministic local rule summary** from CVSS and CISA KEV metadata so offline users still get plain-English guidance. See [SECURITY_AUDIT.md](./SECURITY_AUDIT.md) for the full post-build AppSec audit and `Before`/`After` diffs.
 
 The output is written for someone who does not know what a CPE range is:
 
@@ -202,16 +202,18 @@ The webview runs under a locked-down CSP — `object-src 'none'`, `base-uri 'sel
 
 ---
 
-## Testing
+## Testing & AppSec Audit
+
+See [SECURITY_AUDIT.md](./SECURITY_AUDIT.md) for the full post-build Application Security & honesty audit (`Before`/`After` code fixes and abuse-case matrix).
 
 ```bash
-npm test                                            # 26 frontend tests (Vitest)
-cargo test --manifest-path src-tauri/Cargo.toml     # 24 Rust tests
+npm test                                            # 38 frontend & Worker tests (Vitest)
+cargo test --manifest-path src-tauri/Cargo.toml     # 27 Rust tests
 ```
 
-Rust tests cover the input validators, the package-ID map, the update-channel
-slug, and settings backward-compatibility (an older `settings.json` containing
-keys that have since been removed must still load). Frontend tests cover the CVE matching logic — deliberately organised by failure direction, since the two failure modes have very different costs:
+Rust tests (`27`) cover the input validators, the package-ID map, the update-channel
+slug, bounded `10 MB` CISA KEV parsing + `CVE-YYYY-NNNN+` validation, `StoredCVE` version-verdict persistence, and settings backward-compatibility (an older `settings.json` or `last_scan.json`
+missing newer keys must still load). Frontend & Worker tests (`38`) cover CVE version/product matching (including single-token CPE product disambiguation for `Zoom` vs `Zoom Player` / `Zoom X3 ADSL modem`), degraded KEV risk-dial honesty (`KEV DEGRADED` `–` rather than a lower numeric score), and negative Worker AppSec abuse cases (`401`/`403`/`404`/`413`/`503` + Gemini/Anthropic routing):
 
 - **false positives** — patched app still reported vulnerable, wrong product matched, `git` vs `gitlab`
 - **false negatives** — in-range CVE missed, nested CPE nodes skipped, a CVE cleared because NVD omitted version data
@@ -303,7 +305,7 @@ Being explicit about what isn't done:
 - **Background scanning is UI-bound.** The Rust scheduler fires an event, but CVE lookups live in the frontend, so scheduled scans only run while the window is open.
 - **Coverage is limited to the curated maps** (~55 apps). Unmapped apps scan but can't be auto-patched, and there's no vendor-page fallback yet.
 - **Update checks are opt-in at build time.** Set `PATCHGUARD_UPDATE_REPO=owner/repo` to enable them; without it the app says so rather than reporting itself current. Binary signing and a real auto-updater are still not wired.
-- **Restored scans lose their version verdicts.** A scan reloaded from disk shows its CVEs as `VER?` rather than re-deriving `affected`/`not-affected`, because the CPE ranges aren't persisted — deliberately the cautious direction, but it means a restored view is noisier than a fresh one.
+- **Legacy saved scans default unknown version verdicts safely.** Newly saved scans persist per-CVE `version_match` (`affected` vs `unknown`), while older `last_scan.json` snapshots written before `version_match` existed load cleanly as `VER?` (`unknown`).
 - **The proxy's rate limit is a guardrail, not a quota.** KV is eventually consistent and the counter's read-modify-write isn't atomic, so a single IP can overshoot 20/hr slightly under concurrency.
 - **Scope is third-party apps only** — not the OS itself, Microsoft Store apps, or browser extensions.
 

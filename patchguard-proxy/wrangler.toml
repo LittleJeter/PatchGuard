@@ -5,8 +5,9 @@ compatibility_date = "2024-01-01"
 binding = "RATE_LIMIT_KV"
 id      = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 # wrangler kv:namespace create RATE_LIMIT_KV
-# wrangler secret put ANTHROPIC_API_KEY
-# wrangler secret put PATCHGUARD_APP_TOKEN   (openssl rand -hex 32)
+# wrangler secret put GEMINI_API_KEY          (recommended primary — free tier supported)
+# wrangler secret put ANTHROPIC_API_KEY       (optional fallback)
+# wrangler secret put PATCHGUARD_APP_TOKEN    (openssl rand -hex 32)
 
 # Defaults are the SAFE ones, so a bare `wrangler deploy` cannot accidentally
 # ship the permissive configuration:
